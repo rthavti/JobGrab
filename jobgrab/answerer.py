@@ -1,0 +1,140 @@
+"""Draft answers to free-text screening questions, grounded ONLY in your resume.
+
+Rules (both modes):
+  * first person, factual, no invented tools, employers, numbers or certifications;
+  * a tool/skill the resume doesn't mention is answered honestly ("No hands-on experience with X");
+  * respects the field's character limit.
+
+With ANTHROPIC_API_KEY set: an LLM writes the answer from your resume + the job description.
+Without it: a local composer picks the resume lines that best match the question (no network).
+"""
+import json
+import os
+import re
+import urllib.request
+
+from . import skills
+
+RATING_RE = re.compile(r"\b(rate|rating|level|proficien|none\s*/\s*basic|beginner|expert)\b", re.I)
+STOP = set("the a an and or of in on to for with your you have has had which what how did do does any one is are was "
+           "were be been this that it as at by from into about briefly describe tell us more used current last role "
+           "please share explain give example production".split())
+
+
+def _resume_lines(text):
+    lines = [l.strip(" •-\t") for l in (text or "").splitlines()]
+    return [l for l in lines if len(l) > 40]
+
+
+def _tools_in(question):
+    """Skills named in the question: taxonomy hits + capitalised product-like words (Bicep, Ansible, Vault)."""
+    found = set(skills.extract(question))
+    for w in re.findall(r"\b([A-Z][a-zA-Z0-9+#.]{2,})\b", question):
+        if w.lower() not in STOP and w not in ("Rate", "Briefly", "Which", "What", "Before", "None", "Basic",
+                                               "Intermediate", "Expert", "Describe", "How", "Do", "Have", "Are", "IaC"):
+            found.add(w)
+    return sorted(found)
+
+
+def _has(tool, resume_text, resume_skills):
+    if tool in resume_skills:
+        return True
+    syn = skills.TAXONOMY.get(tool, (0, [tool.lower()]))[1]
+    return any(re.search(s if s.startswith("\\") else re.escape(s), resume_text, re.I) for s in syn) or \
+        re.search(rf"\b{re.escape(tool)}\b", resume_text, re.I) is not None
+
+
+GENERIC = set("ci/cd cicd tools tool pipelines pipeline integrated experience hands-on hands used using role current last "
+              "built maintained module modules template library libraries production".split())
+
+
+def _sentences(text):
+    out = []
+    for line in (text or "").splitlines():
+        for sent in re.split(r"(?<=[.;])\s+", line.strip(" •-\t")):
+            if len(sent) > 30:
+                out.append(sent.strip())
+    return out
+
+
+def _local(question, resume_text, resume_skills, years, limit):
+    q_words = {w for w in re.findall(r"[a-z0-9+#/.-]{3,}", question.lower()) if w not in STOP and w not in GENERIC}
+    asked = skills.matched_phrases(question)                       # {skill: phrase as asked}
+    extra = [w for w in _tools_in(question) if w not in asked and w.lower() not in {p.lower() for p in asked.values()}]
+    have, lack = [], []
+    for k, phrase in asked.items():
+        (have if _has(k, resume_text, resume_skills) else lack).append(phrase)
+    for w in extra:
+        (have if _has(w, resume_text, resume_skills) else lack).append(w)
+    parts = []
+    if RATING_RE.search(question) and (have or lack):
+        lvl = "Expert" if years and years >= 8 else "Intermediate"
+        parts.append("; ".join([f"{h}: {lvl}" for h in have] + [f"{l}: None" for l in lack]) + ".")
+    list_q = re.search(r"\b(which|what)\b.*\b(tools|languages|technologies|stack|frameworks)\b", question, re.I)
+    scored = []
+    for sent in _sentences(resume_text):
+        if len(sent) > 260 or "|" in sent:   # summary paragraphs / headline: too generic to quote
+            continue
+        sw = set(re.findall(r"[a-z0-9+#/.-]{3,}", sent.lower()))
+        hits = sum(1 for h in have if h.lower() not in GENERIC and re.search(re.escape(h), sent, re.I))
+        score = len(q_words & sw) + 3 * hits
+        if re.match(r"^[\w &/-]{3,30}:", sent):          # skill-list line ("Cloud & IaC: ...")
+            score += 2 if list_q else -2                    # right answer to "which tools…", noise otherwise
+        if re.match(r"^(built|designed|led|architected|automated|scaled|managed|developed|ran|deployed|aligned|created)\b", sent, re.I):
+            score += 2                                      # concrete achievement
+        if score >= 2:
+            scored.append((score, -len(sent), sent))
+    chosen = []
+    if list_q:   # "which tools…": lead with the resume's skill lines that name what was asked
+        for sent in _sentences(resume_text):
+            if re.match(r"^[\w &/-]{3,30}:", sent) and any(re.search(re.escape(h), sent, re.I) for h in have):
+                chosen.append(sent)
+    for _, _, sent in sorted(scored, reverse=True):
+        if len(chosen) >= 3:
+            break
+        if sent not in chosen:
+            chosen.append(sent)
+    for sent in chosen[:3 if list_q else 2]:
+        parts.append(sent.rstrip(".;") + ".")
+    if not scored and have:
+        parts.append("Hands-on with " + ", ".join(have) + ".")
+    if lack:
+        parts.append("No hands-on production experience with " + ", ".join(lack) + ".")
+    text = " ".join(parts).strip()
+    return text[:limit].rsplit(" ", 1)[0] if len(text) > limit else text
+
+
+def _llm(question, resume_text, job, limit):
+    key = os.environ["ANTHROPIC_API_KEY"]
+    prompt = (
+        "You are filling a job application screening question for the candidate, in first person.\n"
+        "STRICT RULES: use ONLY facts in the RESUME. Never invent tools, employers, numbers, certifications or "
+        "projects. If the question asks about a tool or skill the resume does not show, say plainly that the "
+        "candidate has no hands-on experience with it (and give 'None' if a rating is asked). Be specific and "
+        f"concise, plain text, at most {limit} characters, no preamble.\n\n"
+        f"QUESTION: {question}\n\nJOB: {(job or {}).get('title','')} at {(job or {}).get('company','')}\n"
+        f"{((job or {}).get('description') or '')[:2500]}\n\nRESUME:\n{resume_text[:9000]}")
+    body = json.dumps({"model": os.environ.get("JOBGRAB_LLM_MODEL", "claude-sonnet-5-5"), "max_tokens": 600,
+                       "messages": [{"role": "user", "content": prompt}]}).encode()
+    req = urllib.request.Request("https://api.anthropic.com/v1/messages", data=body, headers={
+        "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        out = json.loads(r.read())["content"][0]["text"].strip()
+    return out[:limit]
+
+
+def draft(question, job=None, limit=500):
+    """Returns (answer, source) or (None, reason)."""
+    from . import profile
+    pr = profile.get()
+    if not pr:
+        return None, "no resume loaded"
+    text, parsed = pr["raw_text"], pr["parsed"]
+    limit = max(60, min(int(limit or 500), 2000))
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        try:
+            return _llm(question, text, job, limit), "ai"
+        except Exception:
+            pass
+    ans = _local(question, text, set(parsed.get("skills", [])), parsed.get("years_experience"), limit)
+    return (ans, "resume") if len(ans) >= 20 else (None, "nothing relevant on the resume")

@@ -1,0 +1,1196 @@
+"""The agent crew. Each agent is small, idempotent and logs to the `runs` table.
+
+  ScoutAgent      one per portal: searches queries x cities, harvests job cards (Playwright, your session)
+  AtsScoutAgent   startup/company boards via public Greenhouse / Lever / Ashby APIs (no login)
+  EnrichAgent     opens jobs that lack a description and pulls the full JD
+  ScoreAgent      scores every job against the parsed resume, estimates salary
+  ApplyAgent      applies (or queues for 1-click approval) with caps, delays, dry-run and screenshots
+  MailAgent       reads Gmail over IMAP, keeps only replies tied to your applications, classifies them
+  PrepAgent       builds interview prep for shortlisted / applied roles
+
+Orchestrator.cycle() runs them in order; the scheduler calls it at 09:00 and 18:00 IST.
+"""
+import email
+import hashlib
+import imaplib
+import json
+import os
+import random
+import re
+import time
+import traceback
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from email.header import decode_header, make_header
+
+from . import config, db, prep, profile, salary, scoring, skills
+from .browser import ensure_session, first_attr, first_text, human_pause, is_logged_out, portal_context
+from .config import SHOTS_DIR
+from .portals import PORTALS, QUERIES, search_url
+
+
+class Agent:
+    name = "agent"
+
+    def __init__(self, cfg=None):
+        self.cfg = cfg or config.load()
+        self.log_lines = []
+
+    def log(self, msg):
+        line = f"[{datetime.now().strftime('%H:%M:%S')}] {msg}"
+        self.log_lines.append(line)
+        print(f"{self.name}: {line}", flush=True)
+
+    def run(self, **kw):
+        run_id = db.log_run(self.name)
+        try:
+            summary = self.work(**kw) or "ok"
+            db.finish_run(run_id, "ok", summary, self.log_lines)
+            return summary
+        except Exception as e:
+            self.log(traceback.format_exc())
+            db.finish_run(run_id, "error", str(e), self.log_lines)
+            return f"error: {e}"
+
+    def work(self):
+        raise NotImplementedError
+
+
+def job_id(source, url, title, company):
+    key = re.sub(r"[?#].*$", "", url or "") or f"{title}|{company}"
+    return f"{source}:{hashlib.sha1(key.encode()).hexdigest()[:12]}"
+
+
+class ScoutAgent(Agent):
+    def __init__(self, portal, cfg=None):
+        super().__init__(cfg)
+        self.portal, self.name = portal, f"scout:{portal}"
+
+    def work(self):
+        spec = PORTALS[self.portal]
+        cities = list(self.cfg["target"]["locations"])
+        new = seen = 0
+        with portal_context(self.portal, headless=True) as ctx:
+            sess = ensure_session(ctx, self.portal)
+            self.log(f"session: {sess}")
+            if sess in ("challenge", "failed") and self.portal == "linkedin":
+                return f"needs login ({sess})"
+            page = ctx.new_page()
+            for q in QUERIES:
+                for city in cities:
+                    url = search_url(self.portal, q, city)
+                    if not url:
+                        continue
+                    try:
+                        page.goto(url, timeout=45000, wait_until="domcontentloaded")
+                    except Exception as e:
+                        self.log(f"nav fail {url}: {e}")
+                        continue
+                    if is_logged_out(page, self.portal) and self.portal in ("linkedin",):
+                        self.log("session expired — reconnect this portal from the Portals tab")
+                        return "needs login"
+                    human_pause(2, 4)
+                    page.mouse.wheel(0, 4000)
+                    human_pause(1, 2)
+                    for j in self._harvest(page, spec, city):
+                        seen += 1
+                        new += db.upsert_job(j)
+                    human_pause(3, 7)
+        self.log(f"seen {seen}, new {new}")
+        return f"{new} new / {seen} seen"
+
+    def _harvest(self, page, spec, city):
+        cards = []
+        for sel in spec["card"]:
+            cards = page.query_selector_all(sel)
+            if cards:
+                break
+        out = []
+        for c in cards[:40]:
+            title = first_text(c, spec["title"])
+            href = first_attr(c, ["a[href]"] + spec["title"])
+            if not title or not href:
+                continue
+            href = href if href.startswith("http") else page.url.split("/")[0] + "//" + page.url.split("/")[2] + href
+            company = first_text(c, spec["company"])
+            out.append({"id": job_id(self.portal, href, title, company), "source": self.portal, "title": title,
+                        "company": company, "location": first_text(c, spec["location"]) or city,
+                        "url": href, "apply_url": href, "salary_text": first_text(c, spec["salary"]),
+                        "notes": ("exp: " + first_text(c, spec.get("exp", []))) if spec.get("exp") else None,
+                        "posted": datetime.now().date().isoformat()})
+        if not out:  # generic fallback: any link that looks like a job page
+            for a in page.query_selector_all("a[href]"):
+                href = a.get_attribute("href") or ""
+                if re.search(spec["link_re"], href):
+                    t = (a.inner_text() or "").strip().split("\n")[0]
+                    if 6 < len(t) < 120:
+                        out.append({"id": job_id(self.portal, href, t, ""), "source": self.portal, "title": t,
+                                    "company": "", "location": city, "url": href, "apply_url": href,
+                                    "posted": datetime.now().date().isoformat()})
+        return out
+
+
+class AtsScoutAgent(Agent):
+    """Public job-board APIs. Fast, stable, and fully within the boards' intended use."""
+    name = "scout:ats"
+    KEYWORDS = re.compile(r"devops|platform|sre|site reliability|infrastructure|forward deployed|release|"
+                          r"build|ci/cd|engineering manager|cloud", re.I)
+    LOCS = re.compile(r"india|hyderabad|bengaluru|bangalore|chennai|pune|remote|singapore|london|"
+                      r"amsterdam|netherlands|paris|kuala lumpur", re.I)
+
+    def _get(self, url):
+        req = urllib.request.Request(url, headers={"User-Agent": "JobGrab/1.0"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read())
+
+    def work(self):
+        wl, new = self.cfg["ats_watchlist"], 0
+        for slug in wl.get("greenhouse", []):
+            new += self._board(slug, f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true",
+                               lambda d: d.get("jobs", []),
+                               lambda j: (j["title"], j.get("location", {}).get("name", ""), j["absolute_url"],
+                                          re.sub("<[^>]+>", " ", _unescape(j.get("content", "")))))
+        for slug in wl.get("lever", []):
+            new += self._board(slug, f"https://api.lever.co/v0/postings/{slug}?mode=json", lambda d: d,
+                               lambda j: (j["text"], j.get("categories", {}).get("location", ""), j["hostedUrl"],
+                                          j.get("descriptionPlain", "")))
+        for slug in wl.get("ashby", []):
+            new += self._board(slug, f"https://api.ashbyhq.com/posting-api/job-board/{slug}", lambda d: d.get("jobs", []),
+                               lambda j: (j["title"], j.get("location", ""), j["jobUrl"], j.get("descriptionPlain", "")))
+        return f"{new} new"
+
+    def _board(self, slug, url, items, fields):
+        try:
+            data = self._get(url)
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as e:
+            self.log(f"{slug}: skipped ({e})")
+            return 0
+        n = 0
+        for j in items(data):
+            title, loc, link, desc = fields(j)
+            if (self.KEYWORDS.search(title) and not scoring.NON_ENGINEERING.search(title)
+                    and scoring.canonical_city(loc) in self.cfg["target"]["locations"]):
+                n += db.upsert_job({"id": job_id("ats", link, title, slug), "source": f"ats:{slug}",
+                                    "title": title, "company": slug.title(), "location": loc, "url": link,
+                                    "apply_url": link, "description": desc[:20000],
+                                    "company_type": "startup/product", "posted": datetime.now().date().isoformat()})
+        self.log(f"{slug}: {n} new")
+        return n
+
+
+def _unescape(s):
+    import html
+    return html.unescape(s or "")
+
+
+class LivenessAgent(Agent):
+    """Opens every open job's posting (no login, no applying) and marks expired ones closed."""
+    name = "liveness"
+
+    def work(self, limit=300):
+        from playwright.sync_api import sync_playwright
+        rows = db.rows("SELECT id, url, apply_url FROM jobs WHERE status IN ('new','shortlisted','queued','needs_manual') "
+                       "ORDER BY score DESC LIMIT ?", (limit,))
+        closed = 0
+        with sync_playwright() as p:
+            b = p.chromium.launch(headless=True)
+            page = b.new_page()
+            for r in rows:
+                try:
+                    resp = page.goto(r["apply_url"] or r["url"], timeout=30000, wait_until="domcontentloaded")
+                    human_pause(1, 2)
+                    gone = (resp is not None and resp.status in (404, 410)) or CLOSED_RE.search(page.inner_text("body")[:6000]) \
+                        or moved_to_homepage(r["apply_url"] or r["url"], page.url)
+                    if gone and not page.query_selector("form input[type=email], form input[type=file]"):
+                        db.exec_("UPDATE jobs SET status='closed', notes='Posting closed (liveness check)' WHERE id=?", (r["id"],))
+                        closed += 1
+                except Exception as e:
+                    self.log(f"{r['id']}: {e}")
+            b.close()
+        return f"closed {closed} of {len(rows)}"
+
+
+class EnrichAgent(Agent):
+    name = "enrich"
+
+    def work(self, limit=60):
+        todo = db.rows("SELECT id, source, url FROM jobs WHERE (description IS NULL OR description='') "
+                       "AND status NOT IN ('skipped') ORDER BY first_seen DESC LIMIT ?", (limit,))
+        by_portal = {}
+        for j in todo:
+            by_portal.setdefault(j["source"], []).append(j)
+        done = 0
+        for portal, jobs in by_portal.items():
+            ctx_name = portal if portal in PORTALS else "ats"        # company sites, Lever, Workable, web finds
+            with portal_context(ctx_name, headless=True) as ctx:
+                page = ctx.new_page()
+                for j in jobs:
+                    try:
+                        page.goto(j["url"], timeout=40000, wait_until="domcontentloaded")
+                        human_pause(2, 4)
+                        if CLOSED_RE.search(page.inner_text("body")[:6000]):
+                            db.exec_("UPDATE jobs SET status='closed', notes='Posting closed' WHERE id=?", (j["id"],))
+                            continue
+                        desc = ""
+                        for s in (PORTALS[portal]["desc"] if portal in PORTALS else
+                                  ["[class*=description]", "#job-details", "#content", "article", "main"]):
+                            el = page.query_selector(s)
+                            if el:
+                                desc = el.inner_text().strip()
+                                break
+                        if not desc:
+                            desc = page.inner_text("main")[:15000] if page.query_selector("main") else ""
+                        if desc:
+                            db.exec_("UPDATE jobs SET description=? WHERE id=?", (desc[:20000], j["id"]))
+                            done += 1
+                    except Exception as e:
+                        self.log(f"{j['id']}: {e}")
+        return f"enriched {done}/{len(todo)}"
+
+
+class ScoreAgent(Agent):
+    name = "score"
+
+    def work(self):
+        prof = profile.get()
+        if not prof:
+            return "no resume uploaded yet"
+        p = prof["parsed"]
+        n = 0
+        for j in db.rows("SELECT * FROM jobs"):
+            j = db.decode(j)
+            city = scoring.canonical_city(j.get("location"))
+            salary.resolve(j, city)
+            j["skills"] = skills.extract(f"{j.get('title','')}\n{j.get('description') or ''}")
+            s, br, matched, gaps = scoring.score(j, p, self.cfg)
+            db.exec_("UPDATE jobs SET score=?, score_breakdown=?, matched=?, gaps=?, skills=?, city=?, "
+                     "est_salary_lpa_low=?, est_salary_lpa_high=?, salary_is_estimate=? WHERE id=?",
+                     (s, json.dumps(br), json.dumps(matched), json.dumps(gaps), json.dumps(j["skills"]), city,
+                      j["est_salary_lpa_low"], j["est_salary_lpa_high"], j["salary_is_estimate"], j["id"]))
+            n += 1
+        return f"scored {n}"
+
+
+SCREENING = [  # (question regex, answers key) — first match wins
+    (r"first name|given name", "first_name"),
+    (r"last name|surname|family name", "last_name"),
+    (r"full name|^name\b|your name", "full_name"),
+    (r"citizen or resident of any of the following|cuba|north korea|sanctioned countr|embargoed countr", "sanctioned_country_citizen"),
+    (r"country of citizenship|citizenship", "citizenship"),
+    (r"how did you (hear|learn|find out) about|where did you (hear|find)|referral source|^source\b", "how_heard"),
+    (r"e-?mail", "email"),
+    (r"^country\b|country of residence", "country"),
+    (r"total.*experience|years of experience|how many years", "total_experience_years"),
+    (r"relevant.*experience|devops.*experience|ci/cd.*experience", "relevant_experience_years"),
+    (r"current.*ctc|current.*salary|current.*compensation", "current_ctc_lpa"),
+    (r"expected.*ctc|expected.*salary|expected.*compensation", "expected_ctc_lpa"),
+    (r"notice period|how soon can you (join|start)|earliest (start|joining)|joining (date|time)", "notice_period_days"),
+    (r"current location|where are you (currently )?(located|based)|current city|^location|^city", "current_location"),
+    (r"preferred (first )?name", "first_name"),
+    (r"relocat", "willing_to_relocate"),
+    (r"phone|mobile", "phone"),
+    (r"linkedin", "linkedin"),
+    (r"authori[sz]ed to work|work permit|legally", "work_authorization_india"),
+    (r"sponsor", "requires_sponsorship_abroad"),
+]
+
+
+LEARNED = None
+
+
+def _clean_opt(o):
+    """'🇮🇳 India +91' -> 'india +91': drop flags/emoji/punctuation at the start, lower-case."""
+    return re.sub(r"^[^a-z0-9]+", "", (o or "").strip().lower())
+
+
+def _pick_option(options, val):
+    """Choose an option only when it is unambiguous:
+    exact match -> the only option starting with the answer -> the only option containing it as a whole word.
+    Flags/emoji are ignored. Anything ambiguous returns None (left for you, never guessed)."""
+    v = _clean_opt(val)
+    if not v:
+        return None
+    opts = [o for o in options if o and _clean_opt(o) not in ("select...", "select", "--", "")]
+    for test in (lambda c: c == v,
+                 lambda c: re.sub(r"\s*\+?\d+$", "", c) == v,          # 'india +91' == 'india'
+                 lambda c: c.startswith(v + " ") or c.startswith(v + "(") or c.startswith(v + ","),
+                 lambda c: re.search(rf"\b{re.escape(v)}\b", c) is not None):
+        hits = [o for o in opts if test(_clean_opt(o))]
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            exact_word = [o for o in hits if _clean_opt(o).split(" +")[0] == v]
+            return exact_word[0] if len(exact_word) == 1 else None
+    return None
+
+
+def _norm_label(t):
+    return re.sub(r"[^a-z0-9 ]+", "", re.sub(r"\s+", " ", (t or "").lower().replace("*", ""))).strip()[:160]
+
+
+def learned_answers():
+    global LEARNED
+    if LEARNED is None:
+        f = config.DATA / "learned_answers.json"
+        LEARNED = json.loads(f.read_text()) if f.exists() else {}
+    return LEARNED
+
+
+def learn(snapshot, known_keys):
+    """Remember answers you typed by hand (exact question text -> your answer) for next time."""
+    la = learned_answers()
+    changed = False
+    for label, val in snapshot.items():
+        k = _norm_label(label)
+        if k and val and len(k) > 2 and k not in known_keys and la.get(k) != val:
+            la[k] = val
+            changed = True
+    if changed:
+        (config.DATA / "learned_answers.json").write_text(json.dumps(la, indent=2, ensure_ascii=False))
+
+
+SUCCESS_RE = re.compile(
+    r"thank(s| you) for (applying|your application|your interest)|application (has been |was )?(successfully )?"
+    r"(submitted|received|sent|complete)|you('ve| have) (successfully )?applied|successfully applied|"
+    r"your application (is|has been) (on its way|submitted)|we('ve| have) received your application|applied successfully|"
+    r"je sollicitatie is (verstuurd|verzonden|ontvangen)|bedankt voor je sollicitatie|"
+    r"votre candidature a (bien )?été (envoyée|transmise|reçue)|merci pour votre candidature|"
+    r"ihre bewerbung wurde (erfolgreich )?(gesendet|übermittelt|versandt)|vielen dank für ihre bewerbung|"
+    r"permohonan anda telah dihantar", re.I)
+ERROR_RE = re.compile(r"this field is required|is required|please (fill|enter|select|complete)|can't be blank|invalid", re.I)
+# Indeed and others localise by country: nl / fr / de / ms (Netherlands, Paris, Germany, Malaysia) + English
+APPLY_WORDS = ("Apply for this job", "Apply now", "Easy Apply", "Apply", "I'm interested", "I am interested",
+               "Snelsollicitatie", "Solliciteer nu", "Solliciteren", "Solliciteer",
+               "Postuler maintenant", "Candidature simplifiée", "Postuler", "Candidater",
+               "Jetzt bewerben", "Schnellbewerbung", "Bewerben", "Mohon sekarang", "Mohon")
+SUBMIT_WORDS = ("Submit your application", "Submit application", "Submit", "Sollicitatie versturen", "Verzenden",
+                "Versturen", "Envoyer ma candidature", "Envoyer", "Soumettre", "Bewerbung absenden", "Absenden",
+                "Bewerbung senden", "Hantar permohonan", "Hantar")
+NEXT_WORDS = ("Review your application", "Review", "Next", "Continue", "Doorgaan", "Volgende", "Controleren",
+              "Continuer", "Suivant", "Vérifier", "Weiter", "Überprüfen", "Seterusnya", "Teruskan")
+EXTERNAL_RE = re.compile(r"apply on (the )?company('s)? (site|website)|apply externally|continue to (the )?company|"
+                         r"solliciteren op (de )?(bedrijfs)?website|op de website van het bedrijf|"
+                         r"postuler sur le site (de l'entreprise|de l’entreprise|de l'employeur)|"
+                         r"auf (der )?(unternehmens|firmen)website bewerben|mohon di laman (web )?syarikat", re.I)
+CLOSED_RE = re.compile(
+    r"\b(this|the) (position|job|role|posting|vacancy|opening|requisition)( you('re| are) looking for)? "
+    r"(is|has been|was) (no longer (available|accepting applications|open|active|posted)|closed|filled|removed|expired)|"
+    r"no longer accepting applications|(is|are) not accepting applications|this job (has )?(expired|is closed)|"
+    r"job (posting )?(has )?expired|job not found|page not found|404 not found|"
+    r"(deze )?vacature is (niet meer beschikbaar|verlopen|gesloten)|"
+    r"(cette )?offre (d'emploi |d’emploi )?(n'est plus disponible|n’est plus disponible|a expiré)|"
+    r"(diese )?stelle(nanzeige)? ist nicht mehr verfügbar|stellenangebot ist abgelaufen|"
+    r"jawatan ini (telah ditutup|tidak lagi tersedia)", re.I)
+ALREADY_RE = re.compile(r"you('ve| have) already applied|already applied (to|for) this|application already submitted", re.I)
+
+
+def confirmed(page, before_url=""):
+    """True only on an explicit confirmation — never on the word 'applied' alone."""
+    try:
+        body = page.inner_text("body")[:15000]
+    except Exception:
+        return False
+    if SUCCESS_RE.search(body):
+        return True
+    url = page.url.lower()
+    if url != (before_url or "").lower() and re.search(r"confirm|thank|success|submitted", url):
+        return not page.query_selector("[aria-invalid=true]")
+    return False
+
+
+GENERIC_SPEC = {"apply": ["a:has-text('Apply for this job')", "button:has-text('Apply for this job')",
+                          "button:has-text('Apply now')", "a:has-text('Apply now')"], "external_markers": []}
+# Company ATSs that force an account per employer: never auto-registered, always handed to you with the link.
+ACCOUNT_ATS = re.compile(r"myworkdayjobs|workday|successfactors|taleo|icims|oraclecloud|brassring|avature|phenompeople", re.I)
+
+
+COOKIE_DECLINE = ("Use necessary cookies only", "Necessary cookies only", "Only necessary", "Reject all", "Reject All",
+                  "Decline all", "Decline", "Reject", "Deny", "Refuse all", "Tout refuser", "Alles ablehnen",
+                  "Alleen noodzakelijke", "Weigeren", "Nur notwendige")
+
+
+def dismiss_cookies(page):
+    """Close a cookie/consent banner choosing the most private option (never 'accept all')."""
+    for t in COOKIE_DECLINE:
+        try:
+            b = page.get_by_role("button", name=re.compile(rf"^\s*{re.escape(t)}\s*$", re.I))
+            if b.count() and b.first.is_visible():
+                b.first.click(timeout=3000)
+                return t
+        except Exception:
+            continue
+    return None
+
+
+def moved_to_homepage(requested, final):
+    """A job link that lands on the site's front page = the posting was taken down."""
+    from urllib.parse import urlparse
+    a, b = urlparse(requested or ""), urlparse(final or "")
+    specific = (a.path.strip("/") or a.query) and not a.netloc.startswith("to.indeed")
+    return bool(specific) and b.path.strip("/") in ("", "home", "en", "en-us", "en-in", "careers", "jobs") and not b.query
+
+
+def safe_click(el, page=None):
+    """Click that survives invisible overlays (tracking/recaptcha iframes, cookie layers):
+    normal click -> dismiss common banners -> JS click."""
+    try:
+        el.click(timeout=8000)
+        return True
+    except Exception:
+        pass
+    if page is not None:
+        for t in ("Accept", "Accept all", "I agree", "Got it", "Allow all", "OK"):
+            try:
+                b = page.get_by_role("button", name=re.compile(rf"^\s*{t}\s*$", re.I))
+                if b.count() and b.first.is_visible():
+                    b.first.click(timeout=3000)
+                    break
+            except Exception:
+                continue
+        try:
+            el.click(timeout=4000)
+            return True
+        except Exception:
+            pass
+    try:
+        el.evaluate("e => e.click()")
+        return True
+    except Exception:
+        return False
+
+
+class ApplyAgent(Agent):
+    name = "apply"
+
+    def work(self, job_ids=None, interactive=None):
+        a = self.cfg["apply"]
+        modes = a.get("portal_modes", {})
+        # waits for you only when you clicked Auto-apply / Finish now with a visible browser — never in tests or schedules
+        self.interactive = (bool(job_ids) and not a.get("headless", False)) if interactive is None else interactive
+        if job_ids:  # explicit approvals from the UI always run
+            jobs = [db.decode(db.one("SELECT * FROM jobs WHERE id=?", (i,))) for i in job_ids]
+        else:
+            cands = [db.decode(r) for r in db.rows(
+                "SELECT * FROM jobs WHERE status IN ('new','shortlisted') AND score>=? ORDER BY score DESC",
+                (a["auto_min_score"],))]
+            jobs, queued = [], 0
+            for j in cands:
+                ok, why = scoring.eligible(j, self.cfg)
+                db.exec_("UPDATE jobs SET notes=? WHERE id=?", (f"auto-apply: {'yes' if ok else 'no'} — {why}", j["id"]))
+                if not ok:
+                    continue
+                m = modes.get("ats" if j["source"].startswith("ats:") else j["source"], a["mode"])
+                if m == "auto":
+                    jobs.append(j)
+                elif m == "review" and j["status"] == "new":
+                    db.exec_("UPDATE jobs SET status='queued' WHERE id=?", (j["id"],))
+                    queued += 1
+            self.log(f"{len(jobs)} to auto-apply, {queued} queued for review")
+            if not jobs:
+                return f"queued {queued} for review"
+        today = datetime.now().date().isoformat()
+        results = {}
+        fresh = []
+        for j in jobs:
+            if not j:
+                continue
+            if j.get("status") in ("applied", "closed"):
+                self.log(f"{j['company']} — {j['title']}: {j['status']}, skipped")
+                continue
+            j["_portal"] = j["source"] if j["source"] in PORTALS else "ats"   # web / ats:* -> company-site flow
+            fresh.append(j)
+        for portal in {j["_portal"] for j in fresh}:
+            group = [j for j in fresh if j["_portal"] == portal]
+            if portal == "ats":
+                self._apply_ats(group, a, results)
+                continue
+            if portal not in a["portals_enabled"]:
+                for j in group:
+                    self._record(j, portal, "needs_manual", f"{portal} is switched off in Portals")
+                continue
+            used = db.one("SELECT COUNT(*) n FROM applications WHERE portal=? AND applied_at LIKE ? AND mode='submitted'",
+                          (portal, today + "%"))["n"]
+            budget = a.get("portal_caps", {}).get(portal, a["daily_cap_per_portal"]) - used
+            batch = group[:max(0, budget)]
+            if not batch:
+                continue
+            with portal_context(portal, headless=a["headless"]) as ctx:
+                page = ctx.new_page()
+                for j in batch:   # sign-in happens only if a posting actually asks for it
+                    results[j["id"]] = self._apply_one(page, portal, j, ctx=ctx)
+                    time.sleep(random.uniform(a["min_delay_s"], a["max_delay_s"]))
+        return json.dumps(results)[:500] or "nothing to apply"
+
+    def _login_and_retry(self, page, portal, job, spec, ctx):
+        sess = ensure_session(ctx, portal)
+        if sess in ("ok", "logged_in"):
+            return self._apply_one(page, portal, job, spec=spec, ctx=ctx, _retry=True)
+        hint = {"no_credentials": "add your login", "challenge": "click Finish login once",
+                "failed": "click Test login and check the saved password"}.get(sess, "check Portals")
+        return self._record(job, portal, "needs_manual", f"Sign-in needed on {portal}: {hint} (Portals & agents)")
+
+    def _needs_login(self, page):
+        url = page.url.lower()
+        if any(k in url for k in ("/login", "/signin", "/sign-in", "/auth", "secure.indeed.com", "checkpoint")):
+            return True
+        return bool(page.query_selector("input[type=password]")) and bool(re.search(
+            r"sign in|log in|login", page.inner_text("body")[:3000], re.I))
+
+    def _company_link(self, page, ctx):
+        """Follow an 'Apply on company site' button/link. Returns the company URL or None."""
+        loc = page.get_by_text(EXTERNAL_RE)
+        if not loc.count():
+            loc = page.get_by_role("link", name=re.compile(r"company (site|website)", re.I))
+        if not loc.count():
+            return None
+        el = loc.first
+        href = el.evaluate("e => (e.closest('a') && e.closest('a').href) || ''")
+        if href and not href.startswith("javascript"):
+            return href
+        try:
+            with ctx.expect_page(timeout=15000) as pop:
+                el.click()
+            newp = pop.value
+            newp.wait_for_load_state("domcontentloaded")
+            url = newp.url
+            newp.close()
+            return url
+        except Exception:
+            try:
+                el.click()
+                page.wait_for_load_state("domcontentloaded", timeout=15000)
+                return page.url
+            except Exception:
+                return None
+
+    def _apply_external(self, page, job, url, via):
+        host = re.sub(r"^https?://", "", url).split("/")[0].lower()
+        if ACCOUNT_ATS.search(host):
+            return self._record(job, via, "needs_manual",
+                                f"Company portal requires creating an account ({host}) — apply here: {url}")
+        return self._apply_one(page, "company", dict(job, apply_url=url), spec=GENERIC_SPEC, via=via)
+
+    def _apply_one(self, page, portal, job, spec=None, ctx=None, via=None, _retry=False):
+        self._extra_pages = getattr(self, "_extra_pages", [])
+        self._job = job
+        self._tried = set()
+        self._drafted = []
+        try:
+            return self._apply_one_inner(page, portal, job, spec, ctx, via, _retry)
+        finally:
+            for p in self._extra_pages:
+                try:
+                    p.close()
+                except Exception:
+                    pass
+            self._extra_pages = []
+
+    def _apply_one_inner(self, page, portal, job, spec=None, ctx=None, via=None, _retry=False):
+        spec, a = spec or PORTALS[portal], self.cfg["apply"]
+        portal = via or portal
+        try:
+            target = job["apply_url"] or job["url"]
+            page.goto(target, timeout=45000, wait_until="domcontentloaded")
+            human_pause(2, 4)
+            dismiss_cookies(page)
+            if moved_to_homepage(target, page.url):
+                return self._record(job, portal, "closed", f"Posting removed (link now opens {page.url})")
+            body = page.inner_text("body")[:20000]
+            if CLOSED_RE.search(body[:6000]) and not page.query_selector("form input[type=email], form input[type=file]"):
+                return self._record(job, portal, "closed", "Posting closed / no longer accepting applications")
+            if spec.get("external_markers") and (any(m.lower() in body.lower() for m in spec["external_markers"])
+                                                 or EXTERNAL_RE.search(body[:8000])) and ctx:
+                url = self._company_link(page, ctx)
+                if url:
+                    return self._apply_external(page, job, url, portal)
+                return self._record(job, portal, "needs_manual", f"Company-site application — open: {job['url']}")
+            if ALREADY_RE.search(body):
+                return self._record(job, portal, "applied", "Portal shows this was already applied")
+            btn = None
+            for s in spec["apply"]:
+                btn = page.query_selector(s)
+                if btn:
+                    break
+            if not btn:   # any page: find an Apply control by its visible text
+                for t in APPLY_WORDS:
+                    pat = re.compile(rf"^\s*{re.escape(t)}\s*$", re.I)
+                    loc = page.get_by_role("button", name=pat)
+                    if not loc.count():
+                        loc = page.get_by_role("link", name=pat)
+                    if loc.count() and loc.first.is_visible():
+                        btn = loc.first.element_handle()
+                        break
+            form_on_page = page.query_selector("form input[type=email], form input[type=file], #application_form, "
+                                               "textarea, input[required], input[aria-required=true], "
+                                               "select[required], [role=radiogroup], fieldset input[type=radio]")
+            if not btn and not form_on_page:
+                if ctx and not _retry and self._needs_login(page):
+                    return self._login_and_retry(page, portal, job, spec, ctx)
+                return self._record(job, portal, "needs_manual", f"Apply button not found — open: {job['url']}")
+            if btn:
+                n_before = len(ctx.pages) if ctx else 0
+                if not safe_click(btn, page):
+                    return self._record(job, portal, "needs_manual", "Apply button blocked by an overlay")
+                human_pause(2, 4)
+                if ctx and len(ctx.pages) > n_before:          # application opened in a new tab
+                    newp = ctx.pages[-1]
+                    try:
+                        newp.wait_for_load_state("domcontentloaded", timeout=20000)
+                    except Exception:
+                        pass
+                    newp.bring_to_front()
+                    self._extra_pages.append(newp)
+                    page = newp
+                    human_pause(1.5, 3)
+                if ctx and not _retry and self._needs_login(page):
+                    return self._login_and_retry(page, portal, job, spec, ctx)
+                if ctx and spec.get("external_markers") and EXTERNAL_RE.search(page.inner_text("body")[:5000]):
+                    url = self._company_link(page, ctx)
+                    if url:
+                        return self._apply_external(page, job, url, portal)
+            last_sig, stuck = None, 0
+            for _ in range(25):
+                dismiss_cookies(page)  # multi-step forms (LinkedIn Easy Apply, Indeed Smart Apply ~6-12 steps)
+                unknown = self._fill_form(page)
+                if unknown:
+                    return self._handoff(page, job, portal, f"Needs your answer: {unknown[:120]}")
+                sig = page.url + "|" + (page.inner_text("body")[:600] if page.query_selector("body") else "")
+                stuck = stuck + 1 if sig == last_sig else 0
+                last_sig = sig
+                if stuck >= 2:
+                    err = ERROR_RE.search(page.inner_text("body")[:15000] or "")
+                    return self._handoff(page, job, portal, "Stuck on a step" + (f": '{err.group(0)}'" if err else ""))
+                nxt = None
+                for label in SUBMIT_WORDS + NEXT_WORDS:
+                    loc = page.get_by_role("button", name=re.compile(rf"^\s*{re.escape(label)}\b", re.I))
+                    if loc.count() and loc.first.is_visible():
+                        nxt = loc.first.element_handle()
+                        break
+                if not nxt:
+                    break
+                label = nxt.inner_text().strip()
+                is_submit = any(label.lower().startswith(w.lower()) for w in SUBMIT_WORDS)
+                if self._blocking_captcha(page):
+                    return self._handoff(page, job, portal, "Captcha on the form")
+                if is_submit:
+                    if self._drafted and a.get("ai_answers", "draft") == "draft":
+                        return self._handoff(page, job, portal, f"Review {len(self._drafted)} drafted answer(s) from your resume")
+                    shot = self._shot(page, job)
+                    if a["dry_run"]:
+                        return self._record(job, portal, "dry_run", "Reached final submit (dry run — not sent)", shot=shot)
+                    before = page.url
+                    safe_click(nxt, page)
+                    for _ in range(10):
+                        human_pause(1, 1.5)
+                        if confirmed(page, before):
+                            return self._record(job, portal, "applied", "Submitted — confirmation page seen",
+                                                shot=self._shot(page, job), submitted=True)
+                    err = ERROR_RE.search(page.inner_text("body")[:15000] or "")
+                    reason = f"Submit clicked but the form reported: '{err.group(0)}'" if err else "Submit clicked but no confirmation appeared"
+                    return self._handoff(page, job, portal, reason)
+                safe_click(nxt, page)
+                human_pause(1.5, 3)
+            shot = self._shot(page, job)
+            if a["dry_run"]:
+                if self._needs_login(page) or not page.query_selector("button, input[type=submit]"):
+                    self._debug(page, job, "dry run ended without a form")
+                    return self._record(job, portal, "needs_manual", "Dry run ended without reaching a form", shot=shot)
+                return self._record(job, portal, "dry_run", "One-click apply reached (dry run)", shot=shot)
+            if confirmed(page):
+                return self._record(job, portal, "applied", "One-click apply — confirmation seen", shot=shot, submitted=True)
+            return self._handoff(page, job, portal, "No confirmation after Apply")
+        except Exception as e:
+            try:
+                self._debug(page, job, f"error: {e}")
+            except Exception:
+                pass
+            return self._record(job, portal, "failed", str(e)[:300])
+
+    def _fill_form(self, page):
+        """Fill every empty field we have an answer for (required or not), attach the resume to any
+        resume/CV upload (visible or hidden behind an "Attach" button). Returns the label of the first
+        REQUIRED field it can't answer — the agent then stops instead of guessing."""
+        from .profile import resume_file
+        ans = dict(self.cfg["answers"])
+        if not ans.get("full_name"):
+            ans["full_name"] = f"{ans.get('first_name','')} {ans.get('last_name','')}".strip()
+        label_js = ("e => { const by = (e.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean)"
+                    ".map(id => document.getElementById(id)).filter(Boolean).map(x => x.innerText).join(' ');"
+                    " let near = ''; let c = e.parentElement; for (let k = 0; k < 4 && c && !near; k++, c = c.parentElement) {"
+                    "   const lb = c.querySelector('label, legend'); if (lb && !lb.contains(e)) near = lb.innerText; }"
+                    " let block = ''; if (!near) { let c2 = e.parentElement; for (let k = 0; k < 4 && c2 && !block; k++, c2 = c2.parentElement) {"
+                    "   let p = c2.previousElementSibling; while (p && !block) { const t = (p.innerText || '').trim();"
+                    "     if (t.length > 8 && !/characters? left/i.test(t)) block = t; p = p.previousElementSibling; } } }"
+                    " const ph = e.getAttribute('placeholder') || ''; const generic = /^(enter|type) (your )?answer/i.test(ph);"
+                    " const l = (e.labels && e.labels[0] && e.labels[0].innerText) || e.getAttribute('aria-label') || by || near"
+                    " || block || (generic ? '' : ph) || ''; return l.replace(/\\s+/g,' ').trim().slice(0, 400); }")
+        req_js = ("e => e.required || e.getAttribute('aria-required') === 'true' || "
+                  "!!(e.labels && e.labels[0] && /\\*/.test(e.labels[0].innerText))")
+
+        # 1) resume uploads, including hidden <input type=file> behind "Attach" buttons
+        for inp in page.query_selector_all("input[type=file]"):
+            try:
+                if inp.evaluate("e => e.files && e.files.length"):
+                    continue
+                label = (inp.evaluate(label_js) + " " + (inp.get_attribute("id") or "") + " " +
+                         (inp.get_attribute("name") or "")).lower()
+                if re.search(r"cover", label):
+                    if inp.evaluate(req_js):
+                        missing.append("cover letter (required)")
+                    continue
+                if re.search(r"resume|cv|curriculum", label) or len(page.query_selector_all("input[type=file]")) == 1:
+                    rf = resume_file()
+                    if not rf:
+                        missing.append("resume upload (load your resume first)")
+                        continue
+                    inp.set_input_files(str(rf))
+                    human_pause(1.5, 3)  # let the portal upload/parse it
+            except Exception:
+                continue
+
+        # 2) text / email / tel / select / textarea
+        combos, missing = [], []
+        fields = page.query_selector_all("input:not([type=hidden]):not([type=file]):not([type=checkbox]):not([type=radio])"
+                                         ":not([type=submit]):not([type=button]), select, textarea")
+        for inp in fields:
+            try:
+                if not inp.is_visible() or not inp.is_enabled():
+                    continue
+                if inp.evaluate("e => e.getAttribute('aria-hidden') === 'true' || e.tabIndex === -1 && e.getAttribute('role') !== 'combobox'"
+                                " || (e.offsetWidth < 4 && e.offsetHeight < 4) || getComputedStyle(e).opacity === '0' && e.type !== 'file'"):
+                    continue   # hidden helper inputs that dropdown libraries add, not real questions
+                if (inp.input_value() or "").strip():
+                    continue
+                if (inp.get_attribute("role") or "").lower() == "combobox" and inp.evaluate(
+                        "e => { const c = e.closest('[class*=container],[class*=select],[class*=Select]');"
+                        " return !!(c && c.querySelector('[class*=single-value],[class*=singleValue],[class*=multi-value]')); }"):
+                    continue   # react-select keeps the chosen value outside the <input>
+                ident = inp.evaluate("e => e.id || e.name || ''") + "|" + page.url
+                if ident in self._tried:
+                    continue
+                label = inp.evaluate(label_js)
+                required = inp.evaluate(req_js)
+                tag = inp.evaluate("e => e.tagName")
+                role = (inp.get_attribute("role") or "").lower()
+                key = next((k for rx, k in SCREENING if re.search(rx, label, re.I)), None)
+                learned = learned_answers().get(_norm_label(label))
+                if tag == "TEXTAREA" and key not in ("full_name", "linkedin") and not learned:
+                    mode = self.cfg["apply"].get("ai_answers", "draft")
+                    if mode == "off" or not label:
+                        if required:
+                            missing.append(label or "free-text question")
+                        continue
+                    from .answerer import draft
+                    limit = inp.evaluate("e => e.maxLength > 0 ? e.maxLength : 0") or 500
+                    text, src = draft(label, getattr(self, "_job", None), limit)
+                    if not text:
+                        if required:
+                            missing.append(f"{label[:100]} ({src})")
+                        continue
+                    inp.fill(text)
+                    self._drafted.append((label, text, src))
+                    continue
+                val = (ans.get(key) if key else None) or learned
+                if key == "requires_sponsorship_abroad":
+                    job = getattr(self, "_job", None) or {}
+                    city = job.get("city") or scoring.canonical_city(job.get("location"))
+                    val = "No" if city in ("Hyderabad", "Bengaluru", "Chennai", "Pune", "Remote India", "Other India") else val
+                self._tried.add(ident)
+                if not val:
+                    if required:
+                        missing.append(label or "unlabelled field")
+                    continue
+                if key == "notice_period_days" and str(val) == "0" and (inp.get_attribute("type") or "text") != "number":
+                    val = "Immediate joiner (0 days)"
+                if key == "phone":
+                    has_cc = inp.evaluate("e => { let c = e.parentElement; for (let k = 0; k < 4 && c; k++, c = c.parentElement) {"
+                                          " if (c.querySelector('[role=combobox], select, .iti__flag-container, [class*=country]') ) return true; } return false; }")
+                    digits = re.sub(r"\D", "", str(val))
+                    if has_cc and digits.startswith("91") and len(digits) == 12:
+                        val = digits[2:]          # country picker supplies +91
+                if tag == "SELECT":
+                    opts = [o.strip() for o in inp.evaluate("e => [...e.options].map(o => o.text)")]
+                    pick = _pick_option(opts, str(val))
+                    if pick:
+                        inp.select_option(label=pick)
+                    elif required:
+                        missing.append(f"{label} (no single option matches '{val}')")
+                elif role == "combobox" or key == "current_location":   # dropdowns / city autocomplete: last
+                    combos.append((inp, str(val), required, label, key))
+                else:
+                    inp.fill(str(val))
+            except Exception:
+                continue
+        # 2b) radio groups
+        groups = page.evaluate("""() => { const g = {};
+            document.querySelectorAll('input[type=radio]').forEach(r => {
+              if (!r.name || r.offsetParent === null) return;
+              const fs = r.closest('fieldset'); const lg = fs && fs.querySelector('legend');
+              const q = (lg && lg.innerText) || (r.closest('[role=radiogroup]') && r.closest('[role=radiogroup]').getAttribute('aria-label')) || '';
+              const lab = (r.labels && r.labels[0] && r.labels[0].innerText) || r.value;
+              g[r.name] = g[r.name] || {q: q.trim(), opts: [], checked: false, req: r.required || /\\*/.test(q)};
+              g[r.name].opts.push(lab.trim()); if (r.checked) g[r.name].checked = true; });
+            return g; }""")
+        for name, g in (groups or {}).items():
+            if g["checked"] or not g["q"]:
+                continue
+            key = next((k for rx, k in SCREENING if re.search(rx, g["q"], re.I)), None)
+            val = (ans.get(key) if key else None) or learned_answers().get(_norm_label(g["q"]))
+            if key == "requires_sponsorship_abroad":
+                job = getattr(self, "_job", None) or {}
+                city = job.get("city") or scoring.canonical_city(job.get("location"))
+                val = "No" if city in ("Hyderabad", "Bengaluru", "Chennai", "Pune", "Remote India", "Other India") else val
+            pick = _pick_option(g["opts"], str(val)) if val else None
+            if pick:
+                page.evaluate("([n, t]) => { for (const r of document.getElementsByName(n)) {"
+                              " const l = (r.labels && r.labels[0] && r.labels[0].innerText.trim()) || r.value;"
+                              " if (l === t) { r.click(); return; } } }", [name, pick])
+            elif g["req"]:
+                missing.append(g["q"][:120])
+
+        # 3) comboboxes: type, then pick from the list only if a list actually opened (never a bare Enter,
+        #    which would submit the whole form early)
+        for inp, val, required, label, ckey in combos:
+            try:
+                queries = [val]
+                if ckey == "current_location" and "," in val:
+                    queries.append(val.split(",")[0].strip())       # "Hyderabad" if the full text finds nothing
+                picked = False
+                for qtext in queries:
+                    inp.click()
+                    inp.fill("")
+                    inp.type(qtext, delay=60)
+                    deadline = time.time() + (10 if ckey == "current_location" else 4)  # city lookups go online
+                    prev, stable = None, 0
+                    opts, texts = [], []
+                    while time.time() < deadline:      # wait until the suggestion list stops changing
+                        opts = [o for o in page.query_selector_all("[role=option], [class*=option], .pac-item")
+                                if o.is_visible() and (o.inner_text() or "").strip()]
+                        texts = [(o.inner_text() or "").strip() for o in opts]
+                        ready = texts and not all(re.search(r"loading|searching", t, re.I) for t in texts)
+                        stable = stable + 1 if ready and texts == prev else 0
+                        prev = texts
+                        if stable >= 2:
+                            break
+                        time.sleep(0.5)
+                    for _attempt in range(2):
+                        pick = _pick_option(texts, val)
+                        if not pick:
+                            break
+                        try:
+                            opts[texts.index(pick)].click()
+                        except Exception:
+                            pass
+                        human_pause(0.4, 0.8)
+                        done = inp.evaluate("e => { const c = e.closest('[class*=container],[class*=select],[class*=Select]');"
+                                            " return !!(c && c.querySelector('[class*=single-value],[class*=singleValue]')) ||"
+                                            " (e.value || '').trim().length > 0 && !document.querySelector('[role=option]'); }")
+                        if done:
+                            picked = True
+                            break
+                        time.sleep(1)               # list re-rendered under us: re-read and try once more
+                        opts = [o for o in page.query_selector_all("[role=option], [class*=option], .pac-item") if o.is_visible()]
+                        texts = [(o.inner_text() or "").strip() for o in opts]
+                    if picked:
+                        break
+                if not picked:                                  # ambiguous or no match: never guess
+                    inp.press("Escape")
+                    inp.fill("")
+                    if required:
+                        missing.append(f"{label} (no single option matches '{val}')")
+            except Exception:
+                continue
+        if missing:
+            return missing[0] + (f" (+{len(missing) - 1} more)" if len(missing) > 1 else "")
+        return None
+
+    def _debug(self, page, job, reason):
+        """Save page HTML + an inventory of every form field (used by --test-all)."""
+        d = getattr(self, "debug_dir", None)
+        if not d:
+            return
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            base = job["id"].replace(":", "_")
+            (d / f"{base}.html").write_text(page.content()[:2_000_000], encoding="utf-8")
+            inv = page.evaluate("""() => [...document.querySelectorAll('input,select,textarea,[role=combobox],[role=radiogroup]')].map(e => ({
+                tag: e.tagName, type: e.type || '', role: e.getAttribute('role') || '', id: e.id, name: e.name || '',
+                label: ((e.labels && e.labels[0] && e.labels[0].innerText) || e.getAttribute('aria-label') ||
+                        e.getAttribute('aria-labelledby') || e.getAttribute('placeholder') || '').slice(0, 200),
+                required: !!(e.required || e.getAttribute('aria-required') === 'true'),
+                visible: !!(e.offsetWidth || e.offsetHeight), filled: !!(e.value || (e.files && e.files.length)) }))""")
+            (d / f"{base}.json").write_text(json.dumps({"reason": reason, "url": page.url, "fields": inv}, indent=1),
+                                            encoding="utf-8")
+        except Exception:
+            pass
+
+    def _handoff(self, page, job, portal, reason):
+        """Interactive runs (you clicked Auto-apply / Approve, browser visible): keep the window open,
+        highlight what's missing, wait for you to submit, then record it — and learn your answers.
+        Unattended runs: record needs_manual with the reason and a screenshot."""
+        shot = self._shot(page, job)
+        self._debug(page, job, reason)
+        if not getattr(self, "interactive", False):
+            return self._record(job, portal, "needs_manual", f"{reason} — open: {job['url']}", shot=shot)
+        self.log(f"{job['company']}: waiting for you — {reason}")
+        js_mark = """(msg) => {
+          if (!document.getElementById('jg-banner')) {
+            const b = document.createElement('div'); b.id = 'jg-banner';
+            b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#f5a524;color:#111;font:600 15px system-ui;padding:10px 16px;box-shadow:0 2px 12px #0006';
+            b.textContent = 'JobGrab: ' + msg + ' — fill the red-outlined fields, then click Submit. JobGrab records it when the confirmation appears.';
+            document.body.appendChild(b);
+          }
+          const req = e => e.required || e.getAttribute('aria-required') === 'true' || (e.labels && e.labels[0] && /\\*/.test(e.labels[0].innerText));
+          let first = null;
+          document.querySelectorAll('input:not([type=hidden]),select,textarea').forEach(e => {
+            const empty = e.type === 'file' ? !(e.files && e.files.length) : !(e.value || '').trim();
+            if (req(e) && empty) { (e.closest('div') || e).style.outline = '3px solid #f85149'; first = first || e; }
+          });
+          if (first) first.scrollIntoView({block: 'center'});
+        }"""
+        collect = ("const out = {}; document.querySelectorAll('input:not([type=hidden]):not([type=file]):not([type=password]),select,textarea')"
+                   ".forEach(e => { const l = (e.labels && e.labels[0] && e.labels[0].innerText) || e.getAttribute('aria-label') || '';"
+                   " let v = e.tagName === 'SELECT' ? (e.selectedOptions[0] && e.selectedOptions[0].text) : e.value;"
+                   " if (e.getAttribute('role') === 'combobox') { const c = e.closest('[class*=container],[class*=select]');"
+                   "   const sv = c && c.querySelector('[class*=single-value],[class*=singleValue]'); v = sv ? sv.innerText : v; }"
+                   " if (l && v) out[l.trim()] = String(v).trim(); });")
+        label_js = "() => { " + collect + " return out; }"
+        hook_js = ("() => { if (window.__jgHooked) return; window.__jgHooked = 1;"
+                   " const snap = () => { try { " + collect + " window.__jgSnap && window.__jgSnap(out); } catch (e) {} };"
+                   " document.addEventListener('submit', snap, true);"
+                   " document.addEventListener('click', ev => { const b = ev.target.closest('button,input[type=submit]');"
+                   "   if (b) snap(); }, true); }")
+        holder = {}
+        try:
+            page.expose_binding("__jgSnap", lambda source, data: holder.update(data or {}))
+        except Exception:
+            pass
+        try:
+            page.evaluate(js_mark, reason)
+            page.evaluate(hook_js)
+        except Exception:
+            pass
+        snap, start, url0 = holder, time.time(), page.url
+        while time.time() - start < 900:
+            try:
+                if page.is_closed():
+                    break
+                if confirmed(page, url0):
+                    learn(snap, set(_norm_label(k) for k in self.cfg["answers"]))
+                    return self._record(job, portal, "applied", "Submitted with your help — confirmation seen",
+                                        shot=self._shot(page, job), submitted=True)
+                cur = page.evaluate(label_js)
+                if cur:
+                    snap.update(cur)
+                if not page.query_selector("#jg-banner"):   # navigated (multi-step form): re-mark
+                    page.evaluate(js_mark, reason)
+                    page.evaluate(hook_js)
+            except Exception:
+                if page.is_closed():
+                    break
+            time.sleep(1)
+        if snap:
+            learn(snap, set(_norm_label(k) for k in self.cfg["answers"]))
+        return self._record(job, portal, "needs_manual", f"{reason} — not submitted (window closed or timed out)", shot=shot)
+
+    def _blocking_captcha(self, page):
+        """True only for an interactive challenge. Greenhouse/Lever's invisible reCAPTCHA badge is not one."""
+        for f in page.query_selector_all("iframe[src*='recaptcha'], iframe[src*='hcaptcha'], iframe[title*='challenge' i]"):
+            try:
+                if not f.is_visible():
+                    continue
+                in_badge = f.evaluate("e => !!e.closest('.grecaptcha-badge')")
+                box = f.bounding_box() or {}
+                if in_badge or (box.get("width", 0) < 120 and box.get("height", 0) < 120):
+                    continue
+                src = f.get_attribute("src") or ""
+                if "bframe" in src or "hcaptcha" in src or "anchor" in src and box.get("height", 0) > 50:
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _apply_ats(self, jobs, a, results):
+        """Greenhouse / Lever / Ashby application forms (public, no login)."""
+        used = db.one("SELECT COUNT(*) n FROM applications WHERE portal='ats' AND applied_at LIKE ? AND mode='submitted'",
+                      (datetime.now().date().isoformat() + "%",))["n"]
+        batch = jobs[:max(0, a.get("portal_caps", {}).get("ats", a["daily_cap_per_portal"]) - used)]
+        if not batch:
+            return
+        with portal_context("ats", headless=a["headless"]) as ctx:
+            page = ctx.new_page()
+            for j in batch:
+                url = j["apply_url"] or j["url"]
+                host = re.sub(r"^https?://", "", url).split("/")[0].lower()
+                if ACCOUNT_ATS.search(host):
+                    results[j["id"]] = self._record(j, "company", "needs_manual",
+                                                    f"Company portal requires creating an account ({host}) — apply here: {url}")
+                    continue
+                if "lever.co" in url and not url.rstrip("/").endswith("/apply"):
+                    url = url.rstrip("/") + "/apply"
+                j = dict(j, apply_url=url)
+                results[j["id"]] = self._apply_one(page, "ats", j, spec=GENERIC_SPEC, ctx=ctx, _retry=True)
+                time.sleep(random.uniform(a["min_delay_s"], a["max_delay_s"]))
+
+    def _shot(self, page, job):
+        path = SHOTS_DIR / f"{job['id'].replace(':', '_')}_{int(time.time())}.png"
+        try:
+            page.screenshot(path=str(path), full_page=False)
+            return path.name
+        except Exception:
+            return None
+
+    def _record(self, job, portal, result, detail, shot=None, submitted=False):
+        if getattr(self, "_drafted", None):
+            detail += " | Answers written from your resume: " + " || ".join(
+                f"Q: {q[:120]} A: {t[:600]}" for q, t, _ in self._drafted)
+        status = {"applied": "applied", "dry_run": "queued", "needs_manual": "needs_manual", "failed": "failed",
+                  "closed": "closed"}[result]
+        db.exec_("UPDATE jobs SET status=? WHERE id=?", (status, job["id"]))
+        db.exec_("INSERT INTO applications (job_id, portal, applied_at, mode, result, detail, screenshot) VALUES (?,?,?,?,?,?,?)",
+                 (job["id"], portal, db.now(), "submitted" if submitted else result, result, detail, shot))
+        self.log(f"{job['company']} — {job['title']}: {result} ({detail})")
+        return result
+
+
+CATEGORIES = [
+    ("interview", r"interview|schedule a call|availability for a|next round|technical round|meet the team|calendly"),
+    ("assessment", r"assessment|assignment|coding test|hackerrank|codility|take-home|test link"),
+    ("offer", r"offer letter|pleased to offer|compensation details|offer of employment"),
+    ("rejected", r"unfortunately|not moving forward|regret to inform|other candidates|not been selected|position has been filled"),
+    ("recruiter", r"your profile|opportunity|are you open|exploring|reach out|recruiter|talent acquisition"),
+    ("acknowledged", r"application received|thank you for applying|we have received|successfully applied"),
+]
+STAGE_FROM = {"interview": "interview", "assessment": "assessment", "offer": "offer", "rejected": "rejected"}
+
+
+class MailAgent(Agent):
+    """Gmail over IMAP with an App Password (Google Account -> Security -> App passwords).
+    Only messages that match a company you applied to (or a recruiter reply about a role) are stored."""
+    name = "mail"
+
+    @staticmethod
+    def accounts():
+        """Gmail accounts to read. JOBGRAB_GMAIL_USER/_APP_PASSWORD, plus _2, _3 … for more inboxes
+        (e.g. one address on application forms, another on your resume / portal profiles)."""
+        out = []
+        for sfx in ["", "_2", "_3", "_4"]:
+            u, p = os.environ.get(f"JOBGRAB_GMAIL_USER{sfx}"), os.environ.get(f"JOBGRAB_GMAIL_APP_PASSWORD{sfx}")
+            if u and p:
+                out.append((u.strip(), p.strip().replace(" ", "")))
+        return out
+
+    def work(self, days=14):
+        accts = self.accounts()
+        if not accts:
+            return "Gmail not configured (set JOBGRAB_GMAIL_USER / JOBGRAB_GMAIL_APP_PASSWORD in .env)"
+        own = {u.lower() for u, _ in accts} | {(self.cfg["answers"].get("email") or "").lower()} - {""}
+        apps = db.rows("SELECT a.id aid, j.id jid, j.company, j.title FROM applications a JOIN jobs j ON j.id=a.job_id "
+                       "WHERE a.result IN ('applied','dry_run')")
+        companies = {}
+        for a in apps:
+            for tok in _company_tokens(a["company"]):
+                companies.setdefault(tok, a)
+        total = []
+        for user, pw in accts:
+            try:
+                n = self._read_inbox(user, pw, days, own, companies)
+                total.append(f"{user}: {n}")
+            except imaplib.IMAP4.error as e:
+                self.log(f"{user}: login failed ({e}) — check the App Password")
+                total.append(f"{user}: login failed")
+        return "stored " + ", ".join(total)
+
+    def _read_inbox(self, user, pw, days, own, companies):
+        m = imaplib.IMAP4_SSL("imap.gmail.com")
+        m.login(user, pw)
+        m.select("INBOX", readonly=True)
+        since = (datetime.now() - timedelta(days=days)).strftime("%d-%b-%Y")
+        _, ids = m.search(None, f'(SINCE "{since}")')
+        stored = 0
+        for num in ids[0].split()[-600:]:
+            _, hd = m.fetch(num, "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM SUBJECT DATE)])")
+            _, bd = m.fetch(num, "(BODY.PEEK[TEXT]<0.3000>)")
+            hdr = email.message_from_bytes(hd[0][1])
+            body = bd[0][1].decode("utf-8", "ignore") if bd and isinstance(bd[0], tuple) else ""
+            mid = hdr.get("Message-ID") or f"{user}:{num.decode()}@local"
+            if db.one("SELECT 1 FROM emails WHERE id=?", (mid,)):
+                continue  # same message seen via the other inbox (forwarding) — store once
+            sender, subject = _h(hdr.get("From")), _h(hdr.get("Subject"))
+            if any(o in sender.lower() for o in own):
+                continue  # your own sent mail / self-forwards
+            blob = f"{sender} {subject} {body}".lower()
+            hit = next((a for tok, a in companies.items() if tok in blob), None)
+            cat = next((c for c, rx in CATEGORIES if re.search(rx, blob, re.I)), None)
+            if not hit and cat not in ("recruiter", "interview", "assessment"):
+                continue  # not job-related: never stored
+            if not hit and not re.search(r"devops|platform|sre|engineer|role|position|job", blob):
+                continue
+            snippet = re.sub(r"\s+", " ", re.sub("<[^>]+>", " ", body))[:400]
+            db.exec_("INSERT OR IGNORE INTO emails (id, job_id, application_id, received_at, sender, subject, snippet, category, company_guess) "
+                     "VALUES (?,?,?,?,?,?,?,?,?)",
+                     (mid, hit["jid"] if hit else None, hit["aid"] if hit else None, _date(hdr.get("Date")), sender,
+                      f"[{user.split('@')[0]}] {subject}", snippet, cat or "other", hit["company"] if hit else ""))
+            if hit and cat in STAGE_FROM:
+                db.exec_("UPDATE applications SET stage=? WHERE id=?", (STAGE_FROM[cat], hit["aid"]))
+            stored += 1
+        m.logout()
+        return stored
+
+
+def _company_tokens(name):
+    stop = {"the", "inc", "ltd", "limited", "private", "pvt", "technologies", "technology", "global", "india",
+            "center", "centre", "companies", "group", "solutions", "services", "of", "and"}
+    toks = [t for t in re.findall(r"[a-z0-9]+", (name or "").lower()) if t not in stop and len(t) > 2]
+    return toks[:2]
+
+
+def _h(v):
+    try:
+        return str(make_header(decode_header(v or "")))
+    except Exception:
+        return v or ""
+
+
+def _date(v):
+    try:
+        return email.utils.parsedate_to_datetime(v).astimezone(timezone.utc).isoformat()
+    except Exception:
+        return db.now()
+
+
+class PrepAgent(Agent):
+    name = "prep"
+
+    def work(self):
+        ids = [r["id"] for r in db.rows("SELECT id FROM jobs WHERE status IN ('shortlisted','queued','applied') "
+                                        "OR score>=75 ORDER BY score DESC LIMIT 80")]
+        for i in ids:
+            prep.ensure(i)
+        return f"prep ready for {len(ids)} roles"
+
+
+class Orchestrator:
+    """Morning / evening cycle. Portal scouts run in parallel (separate browser profiles)."""
+
+    def __init__(self):
+        self.cfg = config.load()
+
+    def cycle(self, scout=True, apply=True):
+        out = {}
+        if scout:
+            portals = [p for p in self.cfg["apply"]["portals_enabled"] if p in PORTALS]
+            with ThreadPoolExecutor(max_workers=3) as ex:
+                for p, r in zip(portals, ex.map(lambda p: ScoutAgent(p, self.cfg).run(), portals)):
+                    out[f"scout:{p}"] = r
+            out["scout:ats"] = AtsScoutAgent(self.cfg).run()
+            out["enrich"] = EnrichAgent(self.cfg).run()
+            out["liveness"] = LivenessAgent(self.cfg).run()
+        out["score"] = ScoreAgent(self.cfg).run()
+        if apply:
+            out["apply"] = ApplyAgent(self.cfg).run()
+        out["prep"] = PrepAgent(self.cfg).run()
+        out["mail"] = MailAgent(self.cfg).run()
+        return out
