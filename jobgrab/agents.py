@@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.header import decode_header, make_header
 
-from . import config, db, prep, profile, salary, scoring, skills
+from . import config, db, prep, profile, salary, scoring, skills, tzrule
 from .browser import ensure_session, first_attr, first_text, human_pause, is_logged_out, portal_context
 from .config import SHOTS_DIR
 from .portals import PORTALS, QUERIES, search_url
@@ -96,6 +96,8 @@ class ScoutAgent(Agent):
                     human_pause(1, 2)
                     for j in self._harvest(page, spec, city):
                         seen += 1
+                        if not tzrule.check(j, self.cfg)[0]:      # US / far-time-zone remote: never stored
+                            continue
                         new += db.upsert_job(j)
                     human_pause(3, 7)
         self.log(f"seen {seen}, new {new}")
@@ -171,7 +173,8 @@ class AtsScoutAgent(Agent):
         for j in items(data):
             title, loc, link, desc = fields(j)
             if (self.KEYWORDS.search(title) and not scoring.NON_ENGINEERING.search(title)
-                    and scoring.canonical_city(loc) in self.cfg["target"]["locations"]):
+                    and scoring.canonical_city(loc) in self.cfg["target"]["locations"]
+                    and tzrule.check({"title": title, "location": loc, "description": desc}, self.cfg)[0]):
                 n += db.upsert_job({"id": job_id("ats", link, title, slug), "source": f"ats:{slug}",
                                     "title": title, "company": slug.title(), "location": loc, "url": link,
                                     "apply_url": link, "description": desc[:20000],
@@ -412,16 +415,27 @@ ACCOUNT_ATS = re.compile(r"myworkdayjobs|workday|successfactors|jobs\.sap\.com|c
                          r"amazon\.jobs|careers\.google|jobs\.apple|careers\.microsoft|metacareers", re.I)
 
 
-COOKIE_DECLINE = ("Use necessary cookies only", "Necessary cookies only", "Only necessary", "Reject all", "Reject All",
-                  "Decline all", "Decline", "Reject", "Deny", "Refuse all", "Tout refuser", "Alles ablehnen",
-                  "Alleen noodzakelijke", "Weigeren", "Nur notwendige")
+# job boards whose own login JobGrab manages; any other host is the employer's site
+PORTAL_HOST_RE = re.compile(r"indeed\.|linkedin\.|naukri\.|foundit\.|monsterindia\.|instahyre\.|cutshort\.|hirist\.|"
+                            r"wellfound\.|angel\.co|hiringhood\.|shine\.com|iimjobs\."
+                            + os.environ.get("JOBGRAB_PORTAL_HOSTS_EXTRA", ""), re.I)   # extra hosts: tests only
+
+
+COOKIE_DECLINE = ("Use necessary cookies only", "Necessary cookies only", "Only necessary", "Essential cookies only",
+                  "Accept only essential", "Accept essential", "Only essential", "Reject all", "Reject cookies",
+                  "Reject optional", "Reject non-essential", "Decline all", "Decline cookies", "Decline optional",
+                  "Decline", "Reject", "Deny", "Refuse all", "Refuse", "Tout refuser", "Refuser", "Alles ablehnen",
+                  "Ablehnen", "Alleen noodzakelijke", "Weigeren", "Nur notwendige", "Tolak")
 
 
 def dismiss_cookies(page):
     """Close a cookie/consent banner choosing the most private option (never 'accept all')."""
     for t in COOKIE_DECLINE:
         try:
-            b = page.get_by_role("button", name=re.compile(rf"^\s*{re.escape(t)}\s*$", re.I))
+            pat = re.compile(rf"^\s*{re.escape(t)}( all| cookies)?\s*$", re.I)
+            b = page.get_by_role("button", name=pat)
+            if not b.count():   # consent dialogs sometimes use links / unlabeled divs
+                b = page.locator("button, a, [role=button]").filter(has_text=pat)
             if b.count() and b.first.is_visible():
                 b.first.click(timeout=3000)
                 return t
@@ -447,7 +461,13 @@ def safe_click(el, page=None):
     except Exception:
         pass
     if page is not None:
-        for t in ("Accept", "Accept all", "I agree", "Got it", "Allow all", "OK"):
+        if dismiss_cookies(page):          # most private option first
+            try:
+                el.click(timeout=4000)
+                return True
+            except Exception:
+                pass
+        for t in ("Got it", "OK", "Close", "Dismiss"):   # non-consent overlays only; never "Accept all"
             try:
                 b = page.get_by_role("button", name=re.compile(rf"^\s*{t}\s*$", re.I))
                 if b.count() and b.first.is_visible():
@@ -653,18 +673,32 @@ class ApplyAgent(Agent):
                     if loc.count() and loc.first.is_visible():
                         btn = loc.first.element_handle()
                         break
+            if not btn:   # aria-hidden page behind a consent dialog, or icon-only links: match on raw text
+                dismiss_cookies(page)
+                for t in APPLY_WORDS:
+                    loc = page.locator("a, button, [role=button], input[type=submit]").filter(
+                        has_text=re.compile(rf"^\s*{re.escape(t)}\b", re.I))
+                    for i in range(min(loc.count(), 6)):
+                        if loc.nth(i).is_visible():
+                            btn = loc.nth(i).element_handle()
+                            break
+                    if btn:
+                        break
             form_on_page = page.query_selector("form input[type=email], form input[type=file], #application_form, "
                                                "textarea, input[required], input[aria-required=true], "
                                                "select[required], [role=radiogroup], fieldset input[type=radio]")
             if not btn and not form_on_page:
-                if ctx and not _retry and self._needs_login(page):
+                if ctx and not _retry and PORTAL_HOST_RE.search(page.url) and self._needs_login(page):
                     return self._login_and_retry(page, portal, job, spec, ctx)
                 return self._record(job, portal, "needs_manual", f"Apply button not found — open: {job['url']}")
             if btn:
                 n_before = len(ctx.pages) if ctx else 0
                 if not safe_click(btn, page):
                     return self._record(job, portal, "needs_manual", "Apply button blocked by an overlay")
-                human_pause(2, 4)
+                for _ in range(8):           # wait_for_timeout pumps Playwright events; time.sleep would hide new tabs
+                    page.wait_for_timeout(500)
+                    if ctx and len(ctx.pages) > n_before:
+                        break
                 if ctx and len(ctx.pages) > n_before:          # application opened in a new tab
                     newp = ctx.pages[-1]
                     try:
@@ -682,8 +716,10 @@ class ApplyAgent(Agent):
                 if ACCOUNT_ATS.search(host):
                     return self._record(job, portal, "needs_manual",
                                         f"Company portal requires creating an account ({host}) — apply here: {page.url}")
-                if spec is GENERIC_SPEC and page.query_selector("input[type=password]") and re.search(
-                        r"create (an |your )?account|register|sign up|new user|candidate (login|account)",
+                company_site = not PORTAL_HOST_RE.search(host)
+                if (spec is GENERIC_SPEC or company_site) and page.query_selector("input[type=password]") and re.search(
+                        r"create (an |your )?account|register|sign up|new user|candidate (login|account)"
+                        + (r"|sign in|log in|login" if company_site else ""),
                         page.inner_text("body")[:6000], re.I):
                     return self._record(job, portal, "needs_manual",
                                         f"Company portal requires creating an account — apply here: {page.url}")
@@ -770,8 +806,21 @@ class ApplyAgent(Agent):
                     "   let p = c2.previousElementSibling; while (p && !block) { const t = (p.innerText || '').trim();"
                     "     if (t.length > 8 && !/characters? left/i.test(t)) block = t; p = p.previousElementSibling; } } }"
                     " const ph = e.getAttribute('placeholder') || ''; const generic = /^(enter|type) (your )?answer/i.test(ph);"
-                    " const l = (e.labels && e.labels[0] && e.labels[0].innerText) || e.getAttribute('aria-label') || by || near"
-                    " || block || (generic ? '' : ph) || ''; return l.replace(/\\s+/g,' ').trim().slice(0, 400); }")
+                    " let l = (e.labels && e.labels[0] && e.labels[0].innerText) || e.getAttribute('aria-label') || by || near"
+                    " || block || (generic ? '' : ph) || '';"
+                    # 'Mandatory Question A' / 'Question 3' carry no question: read the real text next to it
+                    " const bare = t => /^[\\s*]*((mandatory|optional|required)\\s+)?(question|q)\\s*[\\w\\d]{0,3}[\\s*:.)-]*$/i.test(t.trim()) || t.trim().length < 4;"
+                    " if (bare(l)) { const ds = (e.getAttribute('aria-describedby') || '').split(/\\s+/).filter(Boolean)"
+                    "   .map(id => document.getElementById(id)).filter(Boolean).map(x => x.innerText).join(' ').trim();"
+                    "   let extra = ds; const lab = (e.labels && e.labels[0]) || null;"
+                    "   let sib = lab ? lab.nextElementSibling : null; while (!extra && sib && !sib.contains(e)) {"
+                    "     const t = (sib.innerText || '').trim(); if (t.length > 8) extra = t; sib = sib.nextElementSibling; }"
+                    "   let c3 = e.parentElement; for (let k = 0; k < 5 && c3 && !extra; k++, c3 = c3.parentElement) {"
+                    "     if (c3.querySelectorAll('input:not([type=hidden]), textarea, select').length > 1) break;"
+                    "     const t = (c3.innerText || '').replace(l, '').replace(/characters? left.*/i, '').trim();"
+                    "     if (t.length > 15 && t.length < 600) extra = t; }"
+                    "   if (extra) l = (l + ': ' + extra); }"
+                    " return l.replace(/\\s+/g,' ').trim().slice(0, 400); }")
         req_js = ("e => e.required || e.getAttribute('aria-required') === 'true' || "
                   "!!(e.labels && e.labels[0] && /\\*/.test(e.labels[0].innerText))")
 
@@ -1001,7 +1050,7 @@ class ApplyAgent(Agent):
           if (first) first.scrollIntoView({block: 'center'});
         }"""
         collect = ("const out = {}; document.querySelectorAll('input:not([type=hidden]):not([type=file]):not([type=password]),select,textarea')"
-                   ".forEach(e => { const l = (e.labels && e.labels[0] && e.labels[0].innerText) || e.getAttribute('aria-label') || '';"
+                   ".forEach(e => { let l = (e.labels && e.labels[0] && e.labels[0].innerText) || e.getAttribute('aria-label') || '';"
                    " let v = e.tagName === 'SELECT' ? (e.selectedOptions[0] && e.selectedOptions[0].text) : e.value;"
                    " if (e.getAttribute('role') === 'combobox') { const c = e.closest('[class*=container],[class*=select]');"
                    "   const sv = c && c.querySelector('[class*=single-value],[class*=singleValue]'); v = sv ? sv.innerText : v; }"

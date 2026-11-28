@@ -47,6 +47,8 @@ DEFAULTS = {
             "min_posted_salary_lpa": 30,     # if pay is posted, its top must reach this
             "min_years_if_unposted": 8,      # if pay is NOT posted, JD must ask for at least this many years
             "require_lead_title": True,      # lead / principal / staff / manager / head / architect / director...
+            "skip_us": True,                 # never scan or apply to US roles (on-site or remote)
+            "max_remote_tz_gap_hours": 5,    # remote roles only if the team's time zone is within this of IST
         },
         "dry_run": True,           # first run: walk the flow, screenshot, but do not click final submit
         "headless": False,

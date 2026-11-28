@@ -162,6 +162,10 @@ def eligible(job, cfg):
     city = job.get("city") or canonical_city(job.get("location"))
     if city not in cfg["target"]["locations"]:
         return False, f"location not targeted ({job.get('location')})"
+    from . import tzrule
+    ok, why = tzrule.check(job, cfg)
+    if not ok:
+        return False, why
     if (job.get("score") or 0) < a["auto_min_score"]:
         return False, f"score {job.get('score')} < {a['auto_min_score']}"
     if r.get("require_lead_title", True) and not LEAD_RE.search(job.get("title") or ""):

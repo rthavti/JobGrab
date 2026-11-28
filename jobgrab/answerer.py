@@ -31,7 +31,8 @@ def _tools_in(question):
     found = set(skills.extract(question))
     for w in re.findall(r"\b([A-Z][a-zA-Z0-9+#.]{2,})\b", question):
         if w.lower() not in STOP and w not in ("Rate", "Briefly", "Which", "What", "Before", "None", "Basic",
-                                               "Intermediate", "Expert", "Describe", "How", "Do", "Have", "Are", "IaC"):
+                                               "Intermediate", "Expert", "Describe", "How", "Do", "Have", "Are", "IaC",
+                                               "Mandatory", "Optional", "Required", "Question", "Answer"):
             found.add(w)
     return sorted(found)
 
@@ -57,6 +58,10 @@ def _sentences(text):
     return out
 
 
+COMPOUND = ("Azure DevOps", "Google Cloud", "GitHub Actions", "GitLab CI", "AWS CodePipeline", "Azure Kubernetes Service",
+            "Red Hat OpenShift", "HashiCorp Vault", "Elastic Stack", "Site Reliability")
+
+
 def _local(question, resume_text, resume_skills, years, limit):
     q_words = {w for w in re.findall(r"[a-z0-9+#/.-]{3,}", question.lower()) if w not in STOP and w not in GENERIC}
     asked = skills.matched_phrases(question)                       # {skill: phrase as asked}
@@ -66,10 +71,25 @@ def _local(question, resume_text, resume_skills, years, limit):
         (have if _has(k, resume_text, resume_skills) else lack).append(phrase)
     for w in extra:
         (have if _has(w, resume_text, resume_skills) else lack).append(w)
+    # product names that contain a generic word ("Azure DevOps" is not "DevOps")
+    for prod in COMPOUND:
+        if re.search(rf"\b{re.escape(prod)}\b", question, re.I):
+            parts_of = {w.lower() for w in prod.split()}
+            have = [h for h in have if h.lower() not in parts_of]
+            lack = [l for l in lack if l.lower() not in parts_of]
+            (have if re.search(rf"\b{re.escape(prod)}\b", resume_text, re.I) else lack).append(prod)
     parts = []
     if RATING_RE.search(question) and (have or lack):
-        lvl = "Expert" if years and years >= 8 else "Intermediate"
-        parts.append("; ".join([f"{h}: {lvl}" for h in have] + [f"{l}: None" for l in lack]) + ".")
+        proj = [x for x in _sentences(resume_text) if not re.match(r"^[\w &/-]{3,30}:", x)]
+
+        def lvl(h):   # Expert only when a project bullet shows it; a skills-list mention alone = Intermediate
+            shown = any(re.search(rf"\b{re.escape(h)}\b", x, re.I) for x in proj)
+            return "Expert" if shown and years and years >= 8 else "Intermediate"
+        out = "; ".join([f"{h}: {lvl(h)}" for h in have] + [f"{l}: None" for l in lack]) + "."
+        return out[:limit]
+    if lack and not have:                       # nothing on the resume for it: say so, no filler
+        out = "No hands-on production experience with " + ", ".join(lack) + "."
+        return out[:limit]
     list_q = re.search(r"\b(which|what)\b.*\b(tools|languages|technologies|stack|frameworks)\b", question, re.I)
     scored = []
     for sent in _sentences(resume_text):
@@ -82,6 +102,8 @@ def _local(question, resume_text, resume_skills, years, limit):
             score += 2 if list_q else -2                    # right answer to "which tools…", noise otherwise
         if re.match(r"^(built|designed|led|architected|automated|scaled|managed|developed|ran|deployed|aligned|created)\b", sent, re.I):
             score += 2                                      # concrete achievement
+        if have and not hits and not list_q:   # question names tools: only quote lines that show them
+            continue
         if score >= 2:
             scored.append((score, -len(sent), sent))
     chosen = []
@@ -97,7 +119,9 @@ def _local(question, resume_text, resume_skills, years, limit):
     for sent in chosen[:3 if list_q else 2]:
         parts.append(sent.rstrip(".;") + ".")
     if not scored and have:
-        parts.append("Hands-on with " + ", ".join(have) + ".")
+        stack = next((x for x in _sentences(resume_text) if re.match(r"^[\w &/-]{3,30}:", x)
+                      and any(re.search(re.escape(h), x, re.I) for h in have)), None)
+        parts.append("Hands-on with " + ", ".join(have) + (f" — part of my core stack ({stack.rstrip('.')})." if stack else "."))
     if lack:
         parts.append("No hands-on production experience with " + ", ".join(lack) + ".")
     text = " ".join(parts).strip()
@@ -123,8 +147,21 @@ def _llm(question, resume_text, job, limit):
     return out[:limit]
 
 
+PLACEHOLDER_WORDS = set("mandatory optional required question questions answer your here please field text "
+                        "additional info information q".split())
+
+
+def is_placeholder(question):
+    """'* Mandatory Question A', 'Question 3', 'Answer' — a label with no actual question in it."""
+    words = [w for w in re.findall(r"[a-z0-9+#]+", (question or "").lower())
+             if w not in PLACEHOLDER_WORDS and w not in STOP and len(w) > 1]
+    return len(words) < 2
+
+
 def draft(question, job=None, limit=500):
     """Returns (answer, source) or (None, reason)."""
+    if is_placeholder(question):
+        return None, "question text not readable — answer it once in the Answer bank"
     from . import profile
     pr = profile.get()
     if not pr:
@@ -137,4 +174,4 @@ def draft(question, job=None, limit=500):
         except Exception:
             pass
     ans = _local(question, text, set(parsed.get("skills", [])), parsed.get("years_experience"), limit)
-    return (ans, "resume") if len(ans) >= 20 else (None, "nothing relevant on the resume")
+    return (ans, "resume") if len(ans) >= 12 else (None, "nothing relevant on the resume")
