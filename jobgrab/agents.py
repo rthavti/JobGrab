@@ -361,7 +361,7 @@ SUCCESS_RE = re.compile(
     r"permohonan anda telah dihantar", re.I)
 ERROR_RE = re.compile(r"this field is required|is required|please (fill|enter|select|complete)|can't be blank|invalid", re.I)
 # Indeed and others localise by country: nl / fr / de / ms (Netherlands, Paris, Germany, Malaysia) + English
-APPLY_WORDS = ("Apply for this job", "Apply now", "Easy Apply", "Apply", "I'm interested", "I am interested",
+APPLY_WORDS = ("Apply with Indeed", "Apply for this job", "Apply now", "Easy Apply", "Apply", "I'm interested", "I am interested",
                "Snelsollicitatie", "Solliciteer nu", "Solliciteren", "Solliciteer",
                "Postuler maintenant", "Candidature simplifiée", "Postuler", "Candidater",
                "Jetzt bewerben", "Schnellbewerbung", "Bewerben", "Mohon sekarang", "Mohon")
@@ -370,7 +370,9 @@ SUBMIT_WORDS = ("Submit your application", "Submit application", "Submit", "Soll
                 "Bewerbung senden", "Hantar permohonan", "Hantar")
 NEXT_WORDS = ("Review your application", "Review", "Next", "Continue", "Doorgaan", "Volgende", "Controleren",
               "Continuer", "Suivant", "Vérifier", "Weiter", "Überprüfen", "Seterusnya", "Teruskan")
-EXTERNAL_RE = re.compile(r"apply on (the )?company('s)? (site|website)|apply externally|continue to (the )?company|"
+EXTERNAL_RE = re.compile(r"apply on (the )?company('s)? (site|website)|apply externally|continue to (the )?company|continue to apply|"
+                         r"continuer pour postuler|continuer vers le site|doorgaan met solliciteren|weiter zur bewerbung|"
+                         r"teruskan untuk memohon|"
                          r"solliciteren op (de )?(bedrijfs)?website|op de website van het bedrijf|"
                          r"postuler sur le site (de l'entreprise|de l’entreprise|de l'employeur)|"
                          r"auf (der )?(unternehmens|firmen)website bewerben|mohon di laman (web )?syarikat", re.I)
@@ -383,6 +385,9 @@ CLOSED_RE = re.compile(
     r"(cette )?offre (d'emploi |d’emploi )?(n'est plus disponible|n’est plus disponible|a expiré)|"
     r"(diese )?stelle(nanzeige)? ist nicht mehr verfügbar|stellenangebot ist abgelaufen|"
     r"jawatan ini (telah ditutup|tidak lagi tersedia)", re.I)
+HUMAN_CHECK_RE = re.compile(r"confirm (that )?you are (a )?human|verify (that )?you are (a )?human|are you a robot|"
+                            r"checking your browser|just a moment\.\.\.|complete the security check|unusual traffic|"
+                            r"press (and|&) hold", re.I)
 ALREADY_RE = re.compile(r"you('ve| have) already applied|already applied (to|for) this|application already submitted", re.I)
 
 
@@ -403,7 +408,8 @@ def confirmed(page, before_url=""):
 GENERIC_SPEC = {"apply": ["a:has-text('Apply for this job')", "button:has-text('Apply for this job')",
                           "button:has-text('Apply now')", "a:has-text('Apply now')"], "external_markers": []}
 # Company ATSs that force an account per employer: never auto-registered, always handed to you with the link.
-ACCOUNT_ATS = re.compile(r"myworkdayjobs|workday|successfactors|taleo|icims|oraclecloud|brassring|avature|phenompeople", re.I)
+ACCOUNT_ATS = re.compile(r"myworkdayjobs|workday|successfactors|jobs\.sap\.com|career\d*\.successfactors|taleo|icims|oraclecloud|brassring|avature|phenompeople|"
+                         r"amazon\.jobs|careers\.google|jobs\.apple|careers\.microsoft|metacareers", re.I)
 
 
 COOKIE_DECLINE = ("Use necessary cookies only", "Necessary cookies only", "Only necessary", "Reject all", "Reject All",
@@ -516,11 +522,25 @@ class ApplyAgent(Agent):
             batch = group[:max(0, budget)]
             if not batch:
                 continue
-            with portal_context(portal, headless=a["headless"]) as ctx:
-                page = ctx.new_page()
-                for j in batch:   # sign-in happens only if a posting actually asks for it
-                    results[j["id"]] = self._apply_one(page, portal, j, ctx=ctx)
-                    time.sleep(random.uniform(a["min_delay_s"], a["max_delay_s"]))
+            pending = list(batch)
+            for _attempt in range(3):          # a closed browser window restarts the browser, not the run
+                if not pending:
+                    break
+                try:
+                    with portal_context(portal, headless=a["headless"]) as ctx:
+                        page = ctx.new_page()
+                        while pending:   # sign-in happens only if a posting actually asks for it
+                            j = pending[0]
+                            if page.is_closed():
+                                page = ctx.new_page()
+                            results[j["id"]] = self._apply_one(page, portal, j, ctx=ctx)
+                            pending.pop(0)
+                            time.sleep(random.uniform(a["min_delay_s"], a["max_delay_s"]))
+                except Exception as e:
+                    self.log(f"{portal}: browser closed or crashed ({str(e)[:120]}) — restarting it")
+                    if pending and pending[0]["id"] not in results:
+                        results[pending[0]["id"]] = self._record(pending[0], portal, "failed", "Browser closed during this job — will retry next run")
+                        pending.pop(0)
         return json.dumps(results)[:500] or "nothing to apply"
 
     def _login_and_retry(self, page, portal, job, spec, ctx):
@@ -540,7 +560,11 @@ class ApplyAgent(Agent):
 
     def _company_link(self, page, ctx):
         """Follow an 'Apply on company site' button/link. Returns the company URL or None."""
-        loc = page.get_by_text(EXTERNAL_RE)
+        loc = page.get_by_role("link", name=EXTERNAL_RE)
+        if not loc.count():
+            loc = page.get_by_role("button", name=EXTERNAL_RE)
+        if not loc.count():
+            loc = page.get_by_text(EXTERNAL_RE)
         if not loc.count():
             loc = page.get_by_role("link", name=re.compile(r"company (site|website)", re.I))
         if not loc.count():
@@ -595,6 +619,13 @@ class ApplyAgent(Agent):
             page.goto(target, timeout=45000, wait_until="domcontentloaded")
             human_pause(2, 4)
             dismiss_cookies(page)
+            host = re.sub(r"^https?://", "", page.url).split("/")[0].lower()
+            if ACCOUNT_ATS.search(host) and spec is not GENERIC_SPEC:     # job board redirected straight to Workday/iCIMS…
+                return self._record(job, portal, "needs_manual",
+                                    f"Company portal requires creating an account ({host}) — apply here: {page.url}")
+            if HUMAN_CHECK_RE.search(page.inner_text("body")[:4000]):
+                return self._record(job, portal, "needs_manual",
+                                    f"Site shows a 'confirm you are human' check — apply by hand: {page.url}")
             if moved_to_homepage(target, page.url):
                 return self._record(job, portal, "closed", f"Posting removed (link now opens {page.url})")
             body = page.inner_text("body")[:20000]
@@ -615,7 +646,7 @@ class ApplyAgent(Agent):
                     break
             if not btn:   # any page: find an Apply control by its visible text
                 for t in APPLY_WORDS:
-                    pat = re.compile(rf"^\s*{re.escape(t)}\s*$", re.I)
+                    pat = re.compile(rf"^\s*{re.escape(t)}\b", re.I)
                     loc = page.get_by_role("button", name=pat)
                     if not loc.count():
                         loc = page.get_by_role("link", name=pat)
@@ -644,6 +675,18 @@ class ApplyAgent(Agent):
                     self._extra_pages.append(newp)
                     page = newp
                     human_pause(1.5, 3)
+                if HUMAN_CHECK_RE.search(page.inner_text("body")[:4000]):
+                    return self._record(job, portal, "needs_manual",
+                                        f"Site shows a 'confirm you are human' check — apply by hand: {page.url}")
+                host = re.sub(r"^https?://", "", page.url).split("/")[0].lower()
+                if ACCOUNT_ATS.search(host):
+                    return self._record(job, portal, "needs_manual",
+                                        f"Company portal requires creating an account ({host}) — apply here: {page.url}")
+                if spec is GENERIC_SPEC and page.query_selector("input[type=password]") and re.search(
+                        r"create (an |your )?account|register|sign up|new user|candidate (login|account)",
+                        page.inner_text("body")[:6000], re.I):
+                    return self._record(job, portal, "needs_manual",
+                                        f"Company portal requires creating an account — apply here: {page.url}")
                 if ctx and not _retry and self._needs_login(page):
                     return self._login_and_retry(page, portal, job, spec, ctx)
                 if ctx and spec.get("external_markers") and EXTERNAL_RE.search(page.inner_text("body")[:5000]):
@@ -702,11 +745,14 @@ class ApplyAgent(Agent):
                 return self._record(job, portal, "applied", "One-click apply — confirmation seen", shot=shot, submitted=True)
             return self._handoff(page, job, portal, "No confirmation after Apply")
         except Exception as e:
+            msg = str(e)
+            if "has been closed" in msg or "Target closed" in msg:
+                return self._record(job, portal, "failed", "Browser tab was closed during this job — will retry next run")
             try:
                 self._debug(page, job, f"error: {e}")
             except Exception:
                 pass
-            return self._record(job, portal, "failed", str(e)[:300])
+            return self._record(job, portal, "failed", msg[:300])
 
     def _fill_form(self, page):
         """Fill every empty field we have an answer for (required or not), attach the resume to any
@@ -872,10 +918,10 @@ class ApplyAgent(Agent):
                         ready = texts and not all(re.search(r"loading|searching", t, re.I) for t in texts)
                         stable = stable + 1 if ready and texts == prev else 0
                         prev = texts
-                        if stable >= 2:
+                        if stable >= 3:          # unchanged for ~1.5 s: lookups finished
                             break
                         time.sleep(0.5)
-                    for _attempt in range(2):
+                    for _attempt in range(4):
                         pick = _pick_option(texts, val)
                         if not pick:
                             break
@@ -884,13 +930,17 @@ class ApplyAgent(Agent):
                         except Exception:
                             pass
                         human_pause(0.4, 0.8)
-                        done = inp.evaluate("e => { const c = e.closest('[class*=container],[class*=select],[class*=Select]');"
-                                            " return !!(c && c.querySelector('[class*=single-value],[class*=singleValue]')) ||"
-                                            " (e.value || '').trim().length > 0 && !document.querySelector('[role=option]'); }")
+                        done = inp.evaluate("([e, pick]) => { const c = e.closest('[class*=container],[class*=select],[class*=Select]');"
+                                            " const sv = c && c.querySelector('[class*=single-value],[class*=singleValue]');"
+                                            " if (sv && sv.innerText.trim()) return true;"
+                                            " const v = (e.value || '').trim().toLowerCase();"
+                                            " const open = [...document.querySelectorAll('[role=option]')].some(o => o.offsetParent !== null);"
+                                            " return v.length > 0 && (!open || pick.toLowerCase().includes(v) || v.includes(pick.toLowerCase().split(',')[0])); }",
+                                            [inp, pick])
                         if done:
                             picked = True
                             break
-                        time.sleep(1)               # list re-rendered under us: re-read and try once more
+                        time.sleep(1.2)             # list re-rendered under us: re-read and try again
                         opts = [o for o in page.query_selector_all("[role=option], [class*=option], .pac-item") if o.is_visible()]
                         texts = [(o.inner_text() or "").strip() for o in opts]
                     if picked:

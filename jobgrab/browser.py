@@ -21,7 +21,10 @@ def portal_context(portal, headless=True):
         try:
             yield ctx
         finally:
-            ctx.close()
+            try:
+                ctx.close()
+            except Exception:
+                pass          # already closed (you closed the window, or a crash): nothing left to clean up
 
 
 def human_pause(lo=1.2, hi=3.5):

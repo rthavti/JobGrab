@@ -2,7 +2,3 @@ data/
 .env
 __pycache__/
 private/
-private/
-seed/*.json
-dist/
-.venv/
