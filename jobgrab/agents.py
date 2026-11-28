@@ -68,17 +68,64 @@ class ScoutAgent(Agent):
         super().__init__(cfg)
         self.portal, self.name = portal, f"scout:{portal}"
 
+    BLOCKED_RE = re.compile(r"access denied|you don't have permission to access|unusual (activity|traffic)|"
+                            r"verify you are human|are you a robot|security check|captcha|too many requests|"
+                            r"let's do a quick security check|join linkedin|sign in to view|authwall", re.I)
+
+    def _diagnose(self, page, url):
+        """Why did a results page yield nothing? Saves the page for the debug bundle."""
+        try:
+            body = page.inner_text("body")[:5000]
+        except Exception:
+            body = ""
+        if is_logged_out(page, self.portal) or re.search(r"sign in|join now|authwall", page.url + body[:600], re.I) \
+                and self.portal == "linkedin":
+            why = "not signed in (LinkedIn shows the sign-in wall) — reconnect it in Portals & agents"
+        elif self.BLOCKED_RE.search(body) or self.BLOCKED_RE.search(page.title() or ""):
+            why = "the site blocked the automated browser (Access Denied / security check)"
+        elif re.search(r"no (matching )?(jobs|results) found|0 jobs|we couldn.t find", body, re.I):
+            why = "no results for this search"
+        else:
+            why = "results page loaded but no job cards matched the selectors (site markup changed)"
+        try:
+            d = config.DATA / "debug"
+            d.mkdir(parents=True, exist_ok=True)
+            stem = d / f"scan_{self.portal}_{datetime.now():%Y%m%d_%H%M%S}"
+            page.screenshot(path=str(stem) + ".png", full_page=False)
+            (stem.with_suffix(".html")).write_text(page.content()[:400000], encoding="utf-8")
+        except Exception:
+            pass
+        self.log(f"0 jobs on {url} — {why}")
+        return why
+
+    def _load_all_cards(self, page, spec):
+        """Wait for client-rendered results, then scroll the results pane (LinkedIn only renders what is in view)."""
+        try:
+            page.wait_for_selector(", ".join(spec["card"]), timeout=15000)
+        except Exception:
+            return
+        panes = spec.get("results_pane")
+        for _ in range(8):
+            if panes:
+                page.evaluate("sels => { for (const s of sels) { const el = document.querySelector(s);"
+                              " if (el && el.scrollHeight > el.clientHeight) { el.scrollBy(0, 900); return; } } }", panes)
+            else:
+                page.mouse.wheel(0, 1500)
+            page.wait_for_timeout(600)
+
     def work(self):
         spec = PORTALS[self.portal]
         cities = list(self.cfg["target"]["locations"])
         new = seen = 0
-        with portal_context(self.portal, headless=True) as ctx:
+        empty_streak, reasons = 0, {}
+        headed = self.portal in self.cfg.get("scan_headed", ["naukri", "linkedin"])
+        with portal_context(self.portal, headless=not headed) as ctx:
             sess = ensure_session(ctx, self.portal)
             self.log(f"session: {sess}")
             if sess in ("challenge", "failed") and self.portal == "linkedin":
                 return f"needs login ({sess})"
             page = ctx.new_page()
-            for q in QUERIES:
+            for q in spec.get("queries") or QUERIES:
                 for city in cities:
                     url = search_url(self.portal, q, city)
                     if not url:
@@ -88,19 +135,29 @@ class ScoutAgent(Agent):
                     except Exception as e:
                         self.log(f"nav fail {url}: {e}")
                         continue
-                    if is_logged_out(page, self.portal) and self.portal in ("linkedin",):
-                        self.log("session expired — reconnect this portal from the Portals tab")
+                    if is_logged_out(page, self.portal) and self.portal in ("linkedin", "naukri"):
+                        self.log("session expired — reconnect this portal from Portals & agents")
                         return "needs login"
-                    human_pause(2, 4)
-                    page.mouse.wheel(0, 4000)
                     human_pause(1, 2)
-                    for j in self._harvest(page, spec, city):
+                    self._load_all_cards(page, spec)
+                    found = self._harvest(page, spec, city)
+                    if not found:
+                        why = self._diagnose(page, url)
+                        reasons[why] = reasons.get(why, 0) + 1
+                        empty_streak += 1
+                        if "blocked" in why or "not signed in" in why:
+                            return f"stopped: {why}"          # no point loading 100 more blocked pages
+                        if empty_streak >= 6 and seen == 0:
+                            return f"stopped after 6 empty searches: {max(reasons, key=reasons.get)}"
+                        continue
+                    empty_streak = 0
+                    for j in found:
                         seen += 1
                         if not tzrule.check(j, self.cfg)[0]:      # US / far-time-zone remote: never stored
                             continue
                         new += db.upsert_job(j)
                     human_pause(3, 7)
-        self.log(f"seen {seen}, new {new}")
+        self.log(f"seen {seen}, new {new}" + (f"; empty searches: {reasons}" if reasons else ""))
         return f"{new} new / {seen} seen"
 
     def _harvest(self, page, spec, city):
@@ -123,8 +180,16 @@ class ScoutAgent(Agent):
                         "notes": ("exp: " + first_text(c, spec.get("exp", []))) if spec.get("exp") else None,
                         "posted": datetime.now().date().isoformat()})
         if not out:  # generic fallback: any link that looks like a job page
+            base = "/".join(page.url.split("/")[:3])
+            seen_links = set()
             for a in page.query_selector_all("a[href]"):
                 href = a.get_attribute("href") or ""
+                if href.startswith("/"):
+                    href = base + href
+                href = re.sub(r"[?#].*$", "", href) if "linkedin.com" in href else href
+                if href in seen_links:
+                    continue
+                seen_links.add(href)
                 if re.search(spec["link_re"], href):
                     t = (a.inner_text() or "").strip().split("\n")[0]
                     if 6 < len(t) < 120:
@@ -277,6 +342,9 @@ class ScoreAgent(Agent):
 
 
 SCREENING = [  # (question regex, answers key) — first match wins
+    (r"(which|what) year .{0,40}(start|began|begin|joined)|since (which|what) year|(start|starting|joining) year|"
+     r"year (did )?you (first )?(start|began|begin)", "career_start_year"),
+    (r"\bare you (currently )?(located|based|living|residing|staying) (in|at|near|around)\b", "located_in"),
     (r"first name|given name", "first_name"),
     (r"last name|surname|family name", "last_name"),
     (r"full name|^name\b|your name", "full_name"),
@@ -421,6 +489,10 @@ ACCOUNT_ATS = re.compile(r"myworkdayjobs|workday|successfactors|jobs\.sap\.com|c
 PORTAL_HOST_RE = re.compile(r"indeed\.|linkedin\.|naukri\.|foundit\.|monsterindia\.|instahyre\.|cutshort\.|hirist\.|"
                             r"wellfound\.|angel\.co|hiringhood\.|shine\.com|iimjobs\."
                             + os.environ.get("JOBGRAB_PORTAL_HOSTS_EXTRA", ""), re.I)   # extra hosts: tests only
+
+
+ACCOUNT_ATS_HTML = re.compile(r"jobs2web|rmk-map|successfactors\.(com|eu)|sapsf|taleo\.net|icims\.com/|"
+                              r"myworkdayjobs\.com|wd\d\.myworkday|brassring|oraclecloud\.com/hcm", re.I)
 
 
 COOKIE_DECLINE = ("Use necessary cookies only", "Necessary cookies only", "Only necessary", "Essential cookies only",
@@ -586,6 +658,24 @@ class ApplyAgent(Agent):
         if key == "requires_sponsorship_abroad":
             city = job.get("city") or scoring.canonical_city(job.get("location"))
             return "No" if city in ("Hyderabad", "Bengaluru", "Chennai", "Pune", "Remote India", "Other India") else val
+        if key == "career_start_year":
+            q = getattr(self, "_q", "") or ""
+            yrs = self.cfg["answers"].get("relevant_experience_years") if re.search(
+                r"devops|ci/?cd|build|release|platform|sre|reliability|cloud|infra", q, re.I) else None
+            yrs = yrs or self.cfg["answers"].get("total_experience_years")
+            try:
+                return str(datetime.now().year - int(float(yrs)))
+            except (TypeError, ValueError):
+                return val
+        if key == "located_in":
+            q = getattr(self, "_q", "") or ""
+            m = re.search(r"\b(?:in|at|near|around)\s+(.+?)\s*\??\s*\*?\s*$", q, re.I)
+            here = (self.cfg["answers"].get("current_location") or "").lower()
+            if not m or not here:
+                return val
+            places = [w.strip().lower() for w in re.split(r"[,/]| or ", m.group(1)) if w.strip()]
+            hit = any(p and (p in here or p.split()[0] in here) for p in places)
+            return "Yes" if hit else "No"
         if key == "worked_here_before":
             company = re.sub(r"\b(inc|ltd|llc|pvt|private|limited|technologies|healthcare|corp(oration)?|co)\b\.?", "",
                              job.get("company") or "", flags=re.I).strip(" ,.")
@@ -670,7 +760,14 @@ class ApplyAgent(Agent):
         portal = via or portal
         try:
             target = job["apply_url"] or job["url"]
-            page.goto(target, timeout=45000, wait_until="domcontentloaded")
+            try:
+                page.goto(target, timeout=45000, wait_until="domcontentloaded")
+            except Exception as e:      # a previous job's late redirect/error page still navigating: settle, retry once
+                if not re.search(r"interrupted by another navigation|ERR_ABORTED|chrome-error", str(e)):
+                    raise
+                page.wait_for_timeout(2000)
+                page.goto("about:blank")
+                page.goto(target, timeout=45000, wait_until="domcontentloaded")
             human_pause(2, 4)
             dismiss_cookies(page)
             host = re.sub(r"^https?://", "", page.url).split("/")[0].lower()
@@ -724,6 +821,13 @@ class ApplyAgent(Agent):
             if not btn and not form_on_page:
                 if ctx and not _retry and PORTAL_HOST_RE.search(page.url) and self._needs_login(page):
                     return self._login_and_retry(page, portal, job, spec, ctx)
+                try:
+                    html = page.content()[:300000]
+                except Exception:
+                    html = ""
+                if ACCOUNT_ATS_HTML.search(html):
+                    return self._record(job, portal, "needs_manual",
+                                        f"Company portal (SuccessFactors/Taleo/iCIMS/Workday) requires an account — apply here: {page.url}")
                 return self._record(job, portal, "needs_manual", f"Apply button not found — open: {job['url']}")
             if btn:
                 n_before = len(ctx.pages) if ctx else 0
@@ -910,7 +1014,9 @@ class ApplyAgent(Agent):
                 role = (inp.get_attribute("role") or "").lower()
                 key = next((k for rx, k in SCREENING if re.search(rx, label, re.I)), None)
                 learned = learned_answers().get(_norm_label(label))
-                if tag == "TEXTAREA" and key not in ("full_name", "linkedin") and not learned:
+                if tag == "TEXTAREA" and key not in ("full_name", "linkedin", "career_start_year", "located_in",
+                                                     "total_experience_years", "relevant_experience_years",
+                                                     "notice_period_days", "current_location") and not learned:
                     mode = self.cfg["apply"].get("ai_answers", "draft")
                     if mode == "off" or not label:
                         if required:
@@ -926,6 +1032,7 @@ class ApplyAgent(Agent):
                     inp.fill(text)
                     self._drafted.append((label, text, src))
                     continue
+                self._q = label
                 val = self._answer_for(key, (ans.get(key) if key else None) or learned)
                 if not val and not key and tag == "SELECT":
                     from .answerer import yes_no_experience
@@ -970,6 +1077,7 @@ class ApplyAgent(Agent):
             if g["checked"] or not g["q"]:
                 continue
             key = next((k for rx, k in SCREENING if re.search(rx, g["q"], re.I)), None)
+            self._q = g["q"]
             val = self._answer_for(key, (ans.get(key) if key else None) or learned_answers().get(_norm_label(g["q"])))
             if not val and not key:
                 from .answerer import yes_no_experience

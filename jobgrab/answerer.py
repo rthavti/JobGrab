@@ -147,6 +147,10 @@ def _llm(question, resume_text, job, limit):
     return out[:limit]
 
 
+NUMERIC_Q = re.compile(r"\b(which|what) (year|month|date)\b|since when|\bhow many\b|number of|\bin years\b|"
+                       r"\b(ctc|salary|lpa|percentage|percent|%|notice period|date of birth|dob|pin ?code|zip)\b", re.I)
+
+
 PLACEHOLDER_WORDS = set("mandatory optional required question questions answer your here please field text "
                         "additional info information q".split())
 
@@ -162,6 +166,8 @@ def draft(question, job=None, limit=500):
     """Returns (answer, source) or (None, reason)."""
     if is_placeholder(question):
         return None, "question text not readable — answer it once in the Answer bank"
+    if NUMERIC_Q.search(question):
+        return None, "asks for a number/year/date — answer it once in the Answer bank"
     from . import profile
     pr = profile.get()
     if not pr:

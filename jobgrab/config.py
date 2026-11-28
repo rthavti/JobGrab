@@ -39,6 +39,7 @@ DEFAULTS = {
         "auto_min_score": 78,      # auto mode only submits at/above this score
         "daily_cap_per_portal": 15,
         "portal_caps": {"linkedin": 8},
+        "scan_headed": ["naukri", "linkedin"],   # these block hidden (headless) browsers: scan in a visible window
         # free-text screening questions: "off" = stop for you, "draft" = fill from your resume then stop for
         # review before submit, "auto" = fill from your resume and submit (answers are saved with the application)
         "ai_answers": "draft",   # per-portal overrides of the daily cap

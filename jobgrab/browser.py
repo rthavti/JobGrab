@@ -14,10 +14,12 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like
 def portal_context(portal, headless=True):
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
-        ctx = p.chromium.launch_persistent_context(
-            str(BROWSER_DIR / portal), headless=headless, user_agent=UA,
-            viewport={"width": 1366, "height": 860}, locale="en-IN", timezone_id="Asia/Kolkata",
-            args=["--disable-blink-features=AutomationControlled"])
+        kw = dict(headless=headless, viewport={"width": 1366, "height": 860}, locale="en-IN",
+                  timezone_id="Asia/Kolkata", args=["--disable-blink-features=AutomationControlled"])
+        try:      # your installed Google Chrome: its own, current user agent (a fixed fake one is easy to spot)
+            ctx = p.chromium.launch_persistent_context(str(BROWSER_DIR / portal), channel="chrome", **kw)
+        except Exception:
+            ctx = p.chromium.launch_persistent_context(str(BROWSER_DIR / portal), user_agent=UA, **kw)
         try:
             yield ctx
         finally:

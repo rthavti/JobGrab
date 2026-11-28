@@ -9,7 +9,10 @@ from urllib.parse import quote_plus
 PORTALS = {
     "naukri": {
         "name": "Naukri", "login": "https://www.naukri.com/nlogin/login",
-        "search": "https://www.naukri.com/{q}-jobs-in-{loc}?experience=12&ctcFilter=50to75&ctcFilter=75to100&jobAge=3",
+        # no ctcFilter: most Naukri posts hide pay and the filter silently drops them; pay is judged later
+        "search": "https://www.naukri.com/{q}-jobs-in-{loc}?experience=12&jobAge=7",
+        "queries": ["lead devops engineer", "devops lead", "devops manager", "principal devops engineer",
+                    "devops architect", "sre lead", "platform engineering lead", "release engineering manager"],
         "slug": "dash",
         "card": [".srp-jobtuple-wrapper", "article.jobTuple", "div.cust-job-tuple"],
         "title": ["a.title", ".title"], "company": ["a.comp-name", ".comp-name", ".subTitle"],
@@ -23,13 +26,22 @@ PORTALS = {
     },
     "linkedin": {
         "name": "LinkedIn", "login": "https://www.linkedin.com/login",
-        "search": "https://www.linkedin.com/jobs/search/?keywords={q}&location={loc}&f_TPR=r86400&f_E=5%2C6",
+        # f_E 4,5,6 = Mid-Senior, Director, Executive (most Lead roles are tagged Mid-Senior); last 7 days
+        "search": "https://www.linkedin.com/jobs/search/?keywords={q}&location={loc}&f_TPR=r604800&f_E=4%2C5%2C6",
+        # LinkedIn understands OR/AND: 4 broad searches per city instead of 18 narrow ones (fewer page loads = less throttling)
+        "queries": ['(devops OR "site reliability" OR SRE) AND (lead OR principal OR staff OR head OR manager OR architect)',
+                    '"platform engineering" AND (lead OR principal OR manager OR head)',
+                    '("release engineering" OR "build and release" OR "CI/CD") AND (lead OR manager OR principal)',
+                    '"forward deployed engineer" OR "AI platform engineer"'],
+        "results_pane": [".jobs-search-results-list", ".scaffold-layout__list > div", ".scaffold-layout__list"],
         "slug": "plus",
-        "card": ["li.jobs-search-results__list-item", "div.job-card-container", "li.scaffold-layout__list-item"],
-        "title": ["a.job-card-list__title", ".job-card-list__title--link", "strong"],
+        "card": ["li.scaffold-layout__list-item", "li[data-occludable-job-id]", "div.job-card-container",
+                 "li.jobs-search-results__list-item"],
+        "title": ["a.job-card-container__link strong", "a.job-card-list__title--link strong", "a.job-card-list__title",
+                  ".job-card-list__title--link", "a.job-card-container__link", "strong"],
         "company": [".artdeco-entity-lockup__subtitle", ".job-card-container__primary-description"],
         "location": [".job-card-container__metadata-item", ".artdeco-entity-lockup__caption"], "salary": [],
-        "link_re": r"linkedin\.com/jobs/view/\d+",
+        "link_re": r"(linkedin\.com)?/jobs/view/\d+",
         "desc": [".jobs-description__content", "#job-details"],
         "apply": ["button.jobs-apply-button:has-text('Easy Apply')"],
         "external_markers": ["Apply on company website"],
