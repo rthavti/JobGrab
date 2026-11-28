@@ -175,3 +175,28 @@ def draft(question, job=None, limit=500):
             pass
     ans = _local(question, text, set(parsed.get("skills", [])), parsed.get("years_experience"), limit)
     return (ans, "resume") if len(ans) >= 12 else (None, "nothing relevant on the resume")
+
+
+YESNO_EXP = re.compile(r"^\W*(have|do|are) you (ever )?(have |got |had )?(any )?(hands[- ]on |prior |previous |professional )?"
+                       r"(worked|experience|used|familiar|proficient|knowledge|exposure)", re.I)
+
+
+def yes_no_experience(question):
+    """'Have you worked with Kubernetes?' -> 'Yes' / 'No' from the resume; None when unclear or mixed."""
+    from . import profile
+    if not YESNO_EXP.search(question or ""):
+        return None
+    pr = profile.get()
+    if not pr:
+        return None
+    text, have_sk = pr["raw_text"], set(pr["parsed"].get("skills", []))
+    asked = list(skills.matched_phrases(question).keys()) + [w for w in _tools_in(question)]
+    asked = [a for a in dict.fromkeys(asked) if a.lower() not in ("have", "you", "ever")]
+    for prod in COMPOUND:                      # "Azure DevOps" is one product, not Azure + DevOps
+        if re.search(rf"\b{re.escape(prod)}\b", question, re.I):
+            parts_of = {w.lower() for w in prod.split()}
+            asked = [a for a in asked if a.lower() not in parts_of] + [prod]
+    if not asked:
+        return None
+    res = {_has(a, text, have_sk) for a in asked}
+    return ("Yes" if res == {True} else "No" if res == {False} else None)

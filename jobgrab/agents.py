@@ -282,6 +282,8 @@ SCREENING = [  # (question regex, answers key) — first match wins
     (r"full name|^name\b|your name", "full_name"),
     (r"citizen or resident of any of the following|cuba|north korea|sanctioned countr|embargoed countr", "sanctioned_country_citizen"),
     (r"country of citizenship|citizenship", "citizenship"),
+    (r"(previously|ever|before)\s+(been\s+)?(worked|employed)\s+(for|at|by)\b|have you (ever )?(worked|been employed) "
+     r"(for|at|by)\b|former (employee|intern)|employed (by|at) (us|this company)", "worked_here_before"),
     (r"how did you (hear|learn|find out) about|where did you (hear|find)|referral source|^source\b", "how_heard"),
     (r"e-?mail", "email"),
     (r"^country\b|country of residence", "country"),
@@ -571,6 +573,38 @@ class ApplyAgent(Agent):
                 "failed": "click Test login and check the saved password"}.get(sess, "check Portals")
         return self._record(job, portal, "needs_manual", f"Sign-in needed on {portal}: {hint} (Portals & agents)")
 
+    HEARD_FALLBACK = ("Company website", "Company Website/Career Site", "Career site", "Careers website", "Careers page",
+                      "Company career site", "Website", "Job board", "Job Board/Website", "Online job board", "Internet",
+                      "Online", "Other")
+    PORTAL_NAMES = {"indeed": "Indeed", "linkedin": "LinkedIn", "naukri": "Naukri", "foundit": "Foundit",
+                    "instahyre": "Instahyre", "cutshort": "Cutshort", "hirist": "Hirist", "wellfound": "Wellfound",
+                    "shine": "Shine", "iimjobs": "iimjobs", "hiringhood": "Hiringhood"}
+
+    def _answer_for(self, key, val):
+        """Answers that depend on the job rather than on a fixed setting."""
+        job = getattr(self, "_job", None) or {}
+        if key == "requires_sponsorship_abroad":
+            city = job.get("city") or scoring.canonical_city(job.get("location"))
+            return "No" if city in ("Hyderabad", "Bengaluru", "Chennai", "Pune", "Remote India", "Other India") else val
+        if key == "worked_here_before":
+            company = re.sub(r"\b(inc|ltd|llc|pvt|private|limited|technologies|healthcare|corp(oration)?|co)\b\.?", "",
+                             job.get("company") or "", flags=re.I).strip(" ,.")
+            pr = profile.get() or {}
+            if not company or len(company) < 3 or not pr.get("raw_text"):
+                return val
+            return "Yes" if re.search(rf"\b{re.escape(company)}\b", pr["raw_text"], re.I) else "No"
+        return val
+
+    def _candidates(self, key, val):
+        """Values to try in order. Only 'how did you hear' has a fallback chain — the true source first."""
+        if key != "how_heard":
+            return [val]
+        job = getattr(self, "_job", None) or {}
+        src = (job.get("source") or "").split(":")[0]
+        out = [self.PORTAL_NAMES[src]] if src in self.PORTAL_NAMES else []
+        out += [v for v in ([val] if val else []) + list(self.HEARD_FALLBACK) if v not in out]
+        return out
+
     def _needs_login(self, page):
         url = page.url.lower()
         if any(k in url for k in ("/login", "/signin", "/sign-in", "/auth", "secure.indeed.com", "checkpoint")):
@@ -856,7 +890,12 @@ class ApplyAgent(Agent):
                 if inp.evaluate("e => e.getAttribute('aria-hidden') === 'true' || e.tabIndex === -1 && e.getAttribute('role') !== 'combobox'"
                                 " || (e.offsetWidth < 4 && e.offsetHeight < 4) || getComputedStyle(e).opacity === '0' && e.type !== 'file'"):
                     continue   # hidden helper inputs that dropdown libraries add, not real questions
-                if (inp.input_value() or "").strip():
+                cur = (inp.input_value() or "").strip()
+                if cur and inp.evaluate("e => e.tagName") == "SELECT" and inp.evaluate(
+                        "e => { const o = e.options[e.selectedIndex]; const t = ((o && o.text) || '').trim();"
+                        " return !o || o.disabled || /^(-+|please (select|choose)|select( one| an option)?|choose( one)?)\\W*$/i.test(t); }"):
+                    cur = ""          # 'Please Select' placeholder is not an answer
+                if cur:
                     continue
                 if (inp.get_attribute("role") or "").lower() == "combobox" and inp.evaluate(
                         "e => { const c = e.closest('[class*=container],[class*=select],[class*=Select]');"
@@ -887,11 +926,10 @@ class ApplyAgent(Agent):
                     inp.fill(text)
                     self._drafted.append((label, text, src))
                     continue
-                val = (ans.get(key) if key else None) or learned
-                if key == "requires_sponsorship_abroad":
-                    job = getattr(self, "_job", None) or {}
-                    city = job.get("city") or scoring.canonical_city(job.get("location"))
-                    val = "No" if city in ("Hyderabad", "Bengaluru", "Chennai", "Pune", "Remote India", "Other India") else val
+                val = self._answer_for(key, (ans.get(key) if key else None) or learned)
+                if not val and not key and tag == "SELECT":
+                    from .answerer import yes_no_experience
+                    val = yes_no_experience(label)
                 self._tried.add(ident)
                 if not val:
                     if required:
@@ -907,7 +945,7 @@ class ApplyAgent(Agent):
                         val = digits[2:]          # country picker supplies +91
                 if tag == "SELECT":
                     opts = [o.strip() for o in inp.evaluate("e => [...e.options].map(o => o.text)")]
-                    pick = _pick_option(opts, str(val))
+                    pick = next((p for p in (_pick_option(opts, str(c)) for c in self._candidates(key, val)) if p), None)
                     if pick:
                         inp.select_option(label=pick)
                     elif required:
@@ -932,12 +970,12 @@ class ApplyAgent(Agent):
             if g["checked"] or not g["q"]:
                 continue
             key = next((k for rx, k in SCREENING if re.search(rx, g["q"], re.I)), None)
-            val = (ans.get(key) if key else None) or learned_answers().get(_norm_label(g["q"]))
-            if key == "requires_sponsorship_abroad":
-                job = getattr(self, "_job", None) or {}
-                city = job.get("city") or scoring.canonical_city(job.get("location"))
-                val = "No" if city in ("Hyderabad", "Bengaluru", "Chennai", "Pune", "Remote India", "Other India") else val
-            pick = _pick_option(g["opts"], str(val)) if val else None
+            val = self._answer_for(key, (ans.get(key) if key else None) or learned_answers().get(_norm_label(g["q"])))
+            if not val and not key:
+                from .answerer import yes_no_experience
+                val = yes_no_experience(g["q"])
+            pick = next((p for p in (_pick_option(g["opts"], str(c)) for c in self._candidates(key, val)) if p),
+                        None) if val else None
             if pick:
                 page.evaluate("([n, t]) => { for (const r of document.getElementsByName(n)) {"
                               " const l = (r.labels && r.labels[0] && r.labels[0].innerText.trim()) || r.value;"
@@ -949,7 +987,7 @@ class ApplyAgent(Agent):
         #    which would submit the whole form early)
         for inp, val, required, label, ckey in combos:
             try:
-                queries = [val]
+                queries = self._candidates(ckey, val)
                 if ckey == "current_location" and "," in val:
                     queries.append(val.split(",")[0].strip())       # "Hyderabad" if the full text finds nothing
                 picked = False
@@ -971,7 +1009,7 @@ class ApplyAgent(Agent):
                             break
                         time.sleep(0.5)
                     for _attempt in range(4):
-                        pick = _pick_option(texts, val)
+                        pick = _pick_option(texts, qtext if ckey == "how_heard" else val)
                         if not pick:
                             break
                         try:
