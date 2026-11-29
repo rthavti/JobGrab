@@ -71,6 +71,7 @@ class ScoutAgent(Agent):
         self.portal, self.name = portal, f"scout:{portal}"
 
     BLOCKED_RE = re.compile(r"access denied|you don't have permission to access|unusual (activity|traffic)|"
+                            r"just a moment|additional verification required|checking your browser|ray id|"
                             r"verify you are human|are you a robot|security check|captcha|too many requests|"
                             r"let's do a quick security check|join linkedin|sign in to view|authwall", re.I)
 
@@ -120,7 +121,7 @@ class ScoutAgent(Agent):
         cities = list(self.cfg["target"]["locations"])
         new = seen = 0
         empty_streak, reasons = 0, {}
-        headed = self.portal in self.cfg.get("scan_headed", ["naukri", "linkedin"])
+        headed = self.portal in self.cfg.get("scan_headed", ["naukri", "linkedin", "indeed"])
         with portal_context(self.portal, headless=not headed) as ctx:
             sess = ensure_session(ctx, self.portal)
             self.log(f"session: {sess}")

@@ -81,7 +81,7 @@ DEFAULTS = {
     "ats_watchlist": {  # public job-board APIs (no login, no ToS risk). Wrong slugs are skipped.
         "greenhouse": ["postman", "databricks", "gitlab", "cloudflare", "mongodb", "twilio"],
         "lever": ["cred", "meesho", "genesis"],
-        "ashby": ["sarvam", "crewai"],
+        "ashby": ["sarvam"],
     },
     "llm": {"provider": "anthropic", "model": "claude-sonnet-5-5", "enabled": False},
 }

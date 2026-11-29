@@ -64,6 +64,7 @@ def run(limit=200, only_status=None):
                                                for r in results], indent=1, default=str))
         for f in (DEBUG / stamp).glob("*") if (DEBUG / stamp).exists() else []:
             z.write(f, f"debug/{f.name}")
+        _add_login_scan(z)
         for r in results:
             if r["shot"] and (SHOTS_DIR / r["shot"]).exists():
                 z.write(SHOTS_DIR / r["shot"], f"screenshots/{r['shot']}")
@@ -84,3 +85,33 @@ body{{font:14px system-ui;margin:24px;color:#111}}table{{border-collapse:collaps
 .ok td:nth-child(2){{color:#137333;font-weight:600}}.bad td:nth-child(2){{color:#b3261e;font-weight:600}}</style></head><body>
 <h1>Practice run — {ok} of {len(results)} would apply</h1><p>Nothing was submitted. Upload the debug bundle zip to the chat to get the failures fixed.</p>
 <table><tr><th>#</th><th>Result</th><th>Job</th><th>Where it stopped</th><th>Time</th></tr>{rows}</table></body></html>"""
+
+
+def _add_login_scan(z, days=3):
+    """Login and scan snapshots (data/debug/login_*, scan_*) from the last few days."""
+    import time as _t
+    for f in sorted(DEBUG.glob("login_*")) + sorted(DEBUG.glob("scan_*")):
+        if _t.time() - f.stat().st_mtime < days * 86400:
+            z.write(f, f"debug/{f.name}")
+
+
+def bundle_only():
+    """python run.py --bundle : zip recent login/scan snapshots + agent runs without a practice run."""
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    REPORTS.mkdir(parents=True, exist_ok=True)
+    bundle = REPORTS / f"debug_bundle_{stamp}.zip"
+    from . import db
+    runs = [dict(r) for r in db.rows("SELECT * FROM runs ORDER BY rowid DESC LIMIT 200")] if _has_runs(db) else []
+    with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("agent_runs.json", json.dumps(runs, indent=1, default=str))
+        _add_login_scan(z)
+    print(f"Upload this file to the chat: {bundle}", flush=True)
+    return bundle
+
+
+def _has_runs(db):
+    try:
+        db.rows("SELECT 1 FROM runs LIMIT 1")
+        return True
+    except Exception:
+        return False

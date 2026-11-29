@@ -135,6 +135,28 @@ def _fill_otp(page, code):
     return False
 
 
+BLOCKED_RE = re.compile(r"access denied|you don't have permission to access|just a moment|additional verification required|"
+                        r"unusual (activity|traffic)|are you a robot|request (was )?blocked|reference #?\d", re.I)
+
+
+def _snapshot(page, portal, why):
+    """Saves what the login page looked like, for the debug bundle."""
+    try:
+        d = config.DATA / "debug"
+        d.mkdir(parents=True, exist_ok=True)
+        stem = d / f"login_{portal}_{datetime.now():%Y%m%d_%H%M%S}"
+        page.screenshot(path=str(stem) + ".png")
+        (stem.with_suffix(".txt")).write_text(f"{why}\n{page.url}\n\n{page.inner_text('body')[:5000]}", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _fail(page, portal, status, why):
+    _snapshot(page, portal, why)
+    set_status(portal, status, why)
+    return status
+
+
 def _logged_in(page, spec_user):
     url = page.url.lower()
     on_login = any(k in url for k in ("login", "signin", "sign-in", "auth", "checkpoint"))
@@ -152,9 +174,21 @@ def ensure_session(ctx, portal):
     login_id = (creds[0] if creds else "") or cfg["answers"].get("email", "")
     page = ctx.new_page()
     try:
-        page.goto(PORTALS[portal]["login"], timeout=45000, wait_until="domcontentloaded")
-        human_pause(2.5, 4)
+        login_url = PORTALS[portal]["login"]
+        page.goto(login_url, timeout=45000, wait_until="domcontentloaded")
+        try:   # SPA login pages (Naukri) render the form late: wait for it, or for a redirect away from login
+            page.wait_for_selector(", ".join(user_sel + GENERIC_PASS), state="visible", timeout=15000)
+        except Exception:
+            pass
+        human_pause(1, 2)
+        body0 = page.inner_text("body")[:4000] if page.query_selector("body") else ""
+        if BLOCKED_RE.search(body0) or BLOCKED_RE.search(page.title() or ""):
+            return _fail(page, portal, "challenge",
+                         f"{PORTALS[portal]['name']} refused the automated browser (Access Denied) — click Finish login once")
         if not _visible(page, user_sel + GENERIC_PASS):
+            still_login = any(k in page.url.lower() for k in ("login", "signin", "sign-in", "auth"))
+            if still_login:
+                return _fail(page, portal, "failed", "login page loaded but no login form appeared — click Finish login once")
             set_status(portal, "ok", "session active")
             return "ok"
         if not login_id:
@@ -169,8 +203,7 @@ def ensure_session(ctx, portal):
         # 3. login id
         uel = _visible(page, user_sel)
         if not uel:
-            set_status(portal, "failed", "login field not found")
-            return "failed"
+            return _fail(page, portal, "failed", "login field not found — click Finish login once")
         _type(uel, login_id)
         human_pause(0.6, 1.2)
 
@@ -191,7 +224,12 @@ def ensure_session(ctx, portal):
         if pel:
             _type(pel, creds[1])
             human_pause(0.5, 1)
-            if not _click_text(page, ["Sign in", "Log in", "Login", "Sign In", "Log In"]):
+            form_btn = pel.evaluate_handle("e => { const f = e.closest('form');"
+                                           " return f && f.querySelector('button[type=submit], input[type=submit]'); }")
+            form_btn = form_btn.as_element() if form_btn else None
+            if form_btn and form_btn.is_visible():
+                form_btn.click()
+            elif not _click_text(page, ["Login", "Log in", "Sign in", "Sign In", "Log In"]):
                 btn = _visible(page, spec["submit"])
                 if btn:
                     btn.click()
@@ -224,20 +262,19 @@ def ensure_session(ctx, portal):
             pass
         human_pause(3, 5)
         body = page.inner_text("body")[:6000]
+        if BLOCKED_RE.search(body):
+            return _fail(page, portal, "challenge", "the site blocked the automated login (Access Denied) — click Finish login once")
         if re.search(CHALLENGE_RE, body, re.I) or page.query_selector("iframe[src*='recaptcha'], iframe[src*='hcaptcha']"):
-            set_status(portal, "challenge", "captcha / security check — click Finish login once")
-            return "challenge"
-        if re.search(r"incorrect|invalid|wrong password|doesn'?t match|try again", body, re.I) and _visible(page, GENERIC_PASS + OTP_INPUTS):
-            set_status(portal, "failed", "portal rejected the login — check the saved password")
-            return "failed"
+            return _fail(page, portal, "challenge", "OTP / captcha / new-device check — click Finish login once")
+        if re.search(r"incorrect|invalid|wrong password|doesn'?t match|check the email|try again", body, re.I) \
+                and _visible(page, GENERIC_PASS + OTP_INPUTS):
+            return _fail(page, portal, "failed", "the portal rejected the email/password — re-save the login on Portals & agents")
         if _logged_in(page, spec["user"]):
             set_status(portal, "logged_in", "signed in automatically")
             return "logged_in"
-        set_status(portal, "failed", "still on the login form after submitting")
-        return "failed"
+        return _fail(page, portal, "failed", "still on the login form after submitting — click Finish login once")
     except Exception as e:
-        set_status(portal, "failed", str(e)[:200])
-        return "failed"
+        return _fail(page, portal, "failed", str(e)[:200])
     finally:
         page.close()
 

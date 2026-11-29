@@ -31,6 +31,7 @@ ap.add_argument("--resume")
 ap.add_argument("--connect", choices=list(PORTALS))
 ap.add_argument("--no-scheduler", action="store_true")
 ap.add_argument("--test-all", action="store_true", help="practice-run every job and write a debug bundle")
+ap.add_argument("--bundle", action="store_true", help="zip recent login/scan snapshots + agent runs to upload")
 ap.add_argument("--limit", type=int, default=200)
 ap.add_argument("--check-live", action="store_true", help="mark expired postings closed")
 ap.add_argument("--precheck", action="store_true", help="read Greenhouse questions for all jobs")
@@ -45,6 +46,9 @@ print(f"JobGrab v{_jg.__version__}", flush=True)
 if a.test_all:
     from jobgrab.testrun import run as _t
     _t(a.limit)
+elif a.bundle:
+    from jobgrab.testrun import bundle_only
+    bundle_only()
 elif a.check_live:
     from jobgrab.agents import LivenessAgent
     print(LivenessAgent().run(limit=a.limit))
