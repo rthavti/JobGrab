@@ -21,6 +21,7 @@ Then open **Portals & agents** in the UI. For each portal, click **Add login**, 
 * **OTP or captcha:** LinkedIn and Naukri usually ask for one on a new device. JobGrab doesn't try to bypass it. The portal shows *OTP / captcha*. Click **Finish login**, complete it once in the window that opens, and the session is saved.
 * Each portal has its own mode: **Auto-apply**, **Review first** or **Off**. LinkedIn starts in Review first because it's the strictest about bots.
 * **Time zones:** US roles are skipped, and remote roles are kept only when the team works within 5 hours of India time (change `apply.rules.max_remote_tz_gap_hours` / `skip_us`). On-site roles abroad are unaffected.
+* **Remote boards (no accounts):** Himalayas, Jobicy, Remote OK and We Work Remotely are read through their public feeds twice a day; only roles open to India (worldwide / APAC / India) within your time-zone limit are kept, and you apply on the employer's own page. Listings stay credited to and linked to their board.
 
 ## Daily schedule (IST, change it in Settings)
 

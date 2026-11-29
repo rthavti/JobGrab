@@ -2,6 +2,7 @@
 
   ScoutAgent      one per portal: searches queries x cities, harvests job cards (Playwright, your session)
   AtsScoutAgent   startup/company boards via public Greenhouse / Lever / Ashby APIs (no login)
+  RemoteBoardsAgent  remote boards with public feeds: Himalayas, Jobicy, Remote OK, We Work Remotely (no login)
   EnrichAgent     opens jobs that lack a description and pulls the full JD
   ScoreAgent      scores every job against the parsed resume, estimates salary
   ApplyAgent      applies (or queues for 1-click approval) with caps, delays, dry-run and screenshots
@@ -20,6 +21,7 @@ import re
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -246,6 +248,125 @@ class AtsScoutAgent(Agent):
                                     "company_type": "startup/product", "posted": datetime.now().date().isoformat()})
         self.log(f"{slug}: {n} new")
         return n
+
+
+class RemoteBoardsAgent(Agent):
+    """Remote-job boards with free public feeds (Himalayas, Jobicy, Remote OK, We Work Remotely).
+    No accounts: each listing links to the employer's own application page, which ApplyAgent handles.
+    Polled with the normal twice-a-day scan (the boards ask for no more than hourly; data refreshes daily)."""
+    name = "scout:remote"
+    # who may apply: worldwide, or a region that includes India
+    OPEN_TO_INDIA = re.compile(r"^\s*$|anywhere|worldwide|global|world|apac|asia|india|south asia|"
+                               r"remote\s*$|no restriction|all (countries|locations)", re.I)
+    QUERIES = ("devops", "site reliability", "platform engineer", "release engineer", "infrastructure engineer",
+               "cloud engineer", "forward deployed")
+
+    def _get(self, url, raw=False):
+        req = urllib.request.Request(url, headers={"User-Agent": "JobGrab/1.0 (personal job search)",
+                                                   "Accept": "application/json, application/rss+xml, */*"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            body = r.read()
+        return body if raw else json.loads(body)
+
+    def _keep(self, title, where, desc, tz=None):
+        if not AtsScoutAgent.KEYWORDS.search(title or "") or scoring.NON_ENGINEERING.search(title or ""):
+            return None
+        if not self.OPEN_TO_INDIA.search(where or ""):
+            return None                                    # e.g. "USA only", "Germany": not hireable from India
+        loc = "Remote" + (f" - {where}" if where and where.strip() else " - Worldwide")
+        if tz:
+            loc += " (" + ", ".join(f"UTC{o:+g}" for o in tz) + ")"
+        job = {"title": title, "location": loc, "description": desc or ""}
+        return loc if tzrule.check(job, self.cfg)[0] else None
+
+    def _save(self, board, title, company, loc, link, desc, salary=None):
+        return db.upsert_job({"id": job_id(board, link, title, company), "source": f"remote:{board}",
+                              "title": title, "company": company or "", "location": loc, "url": link,
+                              "apply_url": link, "description": (desc or "")[:20000], "salary_text": salary,
+                              "company_type": "remote-first", "posted": datetime.now().date().isoformat()})
+
+    @staticmethod
+    def _offsets(vals):
+        out = []
+        for v in vals or []:
+            m = re.search(r"([+-]?\d{1,2})(?::?(\d{2}))?", str(v))
+            if m:
+                h = int(m.group(1))
+                out.append(h + (0.5 if m.group(2) == "30" else 0) * (1 if h >= 0 else -1))
+        return out
+
+    def himalayas(self):
+        n = 0
+        for q in self.QUERIES:
+            try:
+                data = self._get(f"https://himalayas.app/jobs/api/search?q={urllib.parse.quote(q)}&sort=recent")
+            except Exception as e:
+                self.log(f"himalayas '{q}': skipped ({e})")
+                continue
+            for j in data.get("jobs", []):
+                where = ", ".join(x.get("name", "") for x in (j.get("locationRestrictions") or []))
+                tz = self._offsets(j.get("timezoneRestrictions"))
+                desc = re.sub("<[^>]+>", " ", _unescape(j.get("description") or j.get("excerpt") or ""))
+                loc = self._keep(j.get("title"), where, desc, tz)
+                if loc and j.get("applicationLink"):
+                    sal = (f"{j.get('currency') or ''} {j.get('minSalary') or ''}-{j.get('maxSalary') or ''}"
+                           if j.get("minSalary") else None)
+                    n += self._save("himalayas", j["title"], j.get("companyName"), loc, j["applicationLink"], desc, sal)
+            human_pause(1, 2)
+        return n
+
+    def jobicy(self):
+        n = 0
+        for tag in ("devops", "sre", "platform", "kubernetes"):
+            try:
+                data = self._get(f"https://jobicy.com/api/v2/remote-jobs?count=100&tag={tag}")
+            except Exception as e:
+                self.log(f"jobicy '{tag}': skipped ({e})")
+                continue
+            for j in data.get("jobs", []):
+                desc = re.sub("<[^>]+>", " ", _unescape(j.get("jobDescription") or j.get("jobExcerpt") or ""))
+                loc = self._keep(j.get("jobTitle"), j.get("jobGeo") or "", desc)
+                if loc and j.get("url"):
+                    n += self._save("jobicy", _unescape(j["jobTitle"]), _unescape(j.get("companyName")), loc, j["url"], desc)
+            human_pause(1, 2)
+        return n
+
+    def remoteok(self):
+        try:
+            data = self._get("https://remoteok.com/api?tag=devops")
+        except Exception as e:
+            self.log(f"remoteok: skipped ({e})")
+            return 0
+        n = 0
+        for j in data[1:] if isinstance(data, list) else []:   # item 0 is the board's legal notice
+            desc = re.sub("<[^>]+>", " ", _unescape(j.get("description") or ""))
+            loc = self._keep(j.get("position"), j.get("location") or "", desc)
+            if loc and (j.get("apply_url") or j.get("url")):
+                n += self._save("remoteok", j["position"], j.get("company"), loc, j.get("url") or j["apply_url"], desc)
+        return n
+
+    def weworkremotely(self):
+        import xml.etree.ElementTree as ET
+        try:
+            root = ET.fromstring(self._get("https://weworkremotely.com/categories/remote-devops-sysadmin-jobs.rss", raw=True))
+        except Exception as e:
+            self.log(f"weworkremotely: skipped ({e})")
+            return 0
+        n = 0
+        for it in root.iter("item"):
+            raw_title = (it.findtext("title") or "")
+            company, _, title = raw_title.partition(": ")
+            desc = re.sub("<[^>]+>", " ", _unescape(it.findtext("description") or ""))
+            loc = self._keep(title or raw_title, it.findtext("region") or "", desc)
+            if loc and it.findtext("link"):
+                n += self._save("weworkremotely", title or raw_title, company, loc, it.findtext("link"), desc)
+        return n
+
+    def work(self):
+        boards = self.cfg.get("remote_boards", ["himalayas", "jobicy", "remoteok", "weworkremotely"])
+        res = {b: getattr(self, b)() for b in boards if hasattr(self, b)}
+        self.log("new: " + ", ".join(f"{k} {v}" for k, v in res.items()))
+        return f"{sum(res.values())} new"
 
 
 def _unescape(s):
@@ -1431,6 +1552,7 @@ class Orchestrator:
                 for p, r in zip(portals, ex.map(lambda p: ScoutAgent(p, self.cfg).run(), portals)):
                     out[f"scout:{p}"] = r
             out["scout:ats"] = AtsScoutAgent(self.cfg).run()
+            out["scout:remote"] = RemoteBoardsAgent(self.cfg).run()
             out["enrich"] = EnrichAgent(self.cfg).run()
             out["liveness"] = LivenessAgent(self.cfg).run()
         out["score"] = ScoreAgent(self.cfg).run()

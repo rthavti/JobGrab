@@ -84,6 +84,12 @@ def check(job, cfg=None):
             name, off = "United States", -5
     if skip_us and name == "United States":
         return False, "US role — skipped"
+    offs = [float(x) for x in re.findall(r"UTC([+-]\d+(?:\.\d+)?)", loc)]
+    if remote and offs:                               # the board states the team's time zones: use them
+        best = min(abs(o - IST) for o in offs)
+        if best > max_gap:
+            return False, f"remote role on UTC{offs[0]:+g} hours ({best:g}h from IST > {max_gap:g}h)"
+        return True, ""
     if remote and off is not None:
         gap = abs(off - IST)
         if gap > max_gap:
