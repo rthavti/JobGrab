@@ -231,8 +231,12 @@ class H(BaseHTTPRequestHandler):
                 from .agents import MailAgent, mail_addresses, set_mail_addresses
                 user = (body.get("user") or "").strip()
                 pw = (body.get("app_password") or "").replace(" ", "")
-                if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", user, re.I) or len(pw) < 12:
-                    return self._send(400, {"error": "enter the Gmail address and the 16-letter App Password"})
+                if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", user, re.I):
+                    return self._send(400, {"error": "enter the Gmail address"})
+                if not re.fullmatch(r"[a-zA-Z]{16}", pw):
+                    return self._send(400, {"error": f"An App Password is exactly 16 letters — you entered {len(pw)} characters. "
+                                                     "Your normal Gmail password won't work here: create one at "
+                                                     "myaccount.google.com/apppasswords while signed in as " + user})
                 ok, msg = MailAgent.test_login(user, pw)
                 if not ok:
                     return self._send(400, {"error": msg})

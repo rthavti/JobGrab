@@ -245,8 +245,9 @@ async function vInbox(){
    ?`<div class="card" style="border-color:var(--warn,#f59e0b)"><h3 style="margin-top:0">Connect Gmail to see replies</h3>
      <div class="sub">JobGrab signs in with a Google <b>App Password</b> (your normal password is never used; revoke it any time at the same Google page), opens the inbox read-only, and keeps only emails about companies you applied to. The App Password is stored in Windows Credential Manager, not in a file.</div>
      <ol class="tiny" style="line-height:1.8"><li>Turn on 2-Step Verification: <a target="_blank" href="https://myaccount.google.com/signinoptions/two-step-verification">myaccount.google.com → Security</a></li>
-     <li>Create an App Password (name it "JobGrab"): <a target="_blank" href="https://myaccount.google.com/apppasswords">myaccount.google.com/apppasswords</a></li>
-     <li>Paste the 16 letters below. Repeat for your second Gmail address.</li></ol>
+     <li>Create an App Password (name it "JobGrab"): <a target="_blank" href="https://myaccount.google.com/apppasswords">myaccount.google.com/apppasswords</a> — check the account shown at the top right of that page is the address you're connecting.</li>
+     <li>Google shows 16 letters in a yellow box (like <code>abcd efgh ijkl mnop</code>) only once. Paste them below. <b>Not</b> your normal Gmail password — Google no longer accepts it for this.</li>
+     <li>Repeat for your second Gmail address (sign in to that account first).</li></ol>
      ${mailForm()}</div>`
    :`<div class="card row" style="justify-content:space-between;align-items:center"><div><b>Gmail:</b> ${ms.accounts.map(a=>`${esc(a)} <a class="tiny" href="#" onclick="mailRemove('${esc(a)}');return false">remove</a>`).join(" · ")}
      <div class="tiny ${failed?"bad":""}">${last?`Last check ${fmtDate(last.finished_at||last.started_at)} — ${esc(last.summary||last.status)}`:"Not checked yet"}</div></div>
@@ -259,10 +260,13 @@ async function vInbox(){
 
 function mailForm(){return `<div class="row" style="margin-top:8px"><input id="mUser" placeholder="you@gmail.com" style="min-width:220px">
   <input id="mPass" type="password" placeholder="16-letter App Password" style="min-width:200px" autocomplete="off">
-  <button class="btn sm pri" onclick="mailSave()">Connect</button></div>`}
+  <button class="btn sm pri" onclick="mailSave()">Connect</button></div><div id="mErr" class="tiny" style="color:var(--bad,#f87171);margin-top:6px;max-width:760px"></div>`}
 async function mailSave(){if(S.demo)return toast("Runs in the live app");
+  const pw=($("#mPass").value||"").replace(/\s+/g,"");
+  if(!/^[a-zA-Z]{16}$/.test(pw)){$("#mErr").textContent=`An App Password is exactly 16 letters — this is ${pw.length} characters, so it's probably your normal Gmail password, which Google no longer accepts here. Create an App Password at myaccount.google.com/apppasswords while signed in as ${$("#mUser").value||"this address"}.`;return}
+  $("#mErr").textContent="Checking with Google…";
   try{const r=await api("/api/mail/account",{method:"POST",body:{user:$("#mUser").value,app_password:$("#mPass").value}});toast(r.message);setTimeout(vInbox,1500)}
-  catch(e){toast((e.message||"Could not connect").split(" — ").pop())}}
+  catch(e){const m=(e.message||"Could not connect").replace(/^[^—]*?\d{3}[^—]*— /,"");$("#mErr").textContent=m;toast("Gmail not connected")}}
 async function mailCheck(){if(S.demo)return toast("Runs in the live app");await api("/api/mail/check",{method:"POST",body:{}});toast("Checking Gmail — new replies appear in a minute");setTimeout(async()=>{S.emails=await api("/api/emails");vInbox()},45000)}
 async function mailRemove(u){if(!confirm(`Disconnect ${u}? The App Password is deleted from this PC.`))return;await api("/api/mail/remove",{method:"POST",body:{user:u}});vInbox()}
 

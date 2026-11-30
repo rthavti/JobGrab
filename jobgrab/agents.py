@@ -1579,7 +1579,9 @@ class MailAgent(Agent):
             msg = str(e)
             if "Application-specific password required" in msg or "web login required" in msg.lower():
                 return False, "Google needs an App Password here, not your normal Gmail password"
-            return False, "Google rejected this address / App Password (check both; IMAP must be on in Gmail settings)"
+            return False, (f"Google refused this App Password for {user}. Usual causes: it was created while signed in to a "
+                           f"different Google account, it was mistyped, or it was revoked — create a new one at "
+                           f"myaccount.google.com/apppasswords while signed in as {user} and paste it straight away")
         except Exception as e:
             return False, f"could not reach Gmail ({e.__class__.__name__}) — check your internet connection"
 
