@@ -79,7 +79,7 @@ DEFAULTS = {
         "requires_sponsorship_abroad": "Yes",
     },
     "ats_watchlist": {  # public job-board APIs (no login, no ToS risk). Wrong slugs are skipped.
-        "greenhouse": ["postman", "databricks", "gitlab", "cloudflare", "mongodb", "twilio"],
+        "greenhouse": ["databricks", "gitlab", "cloudflare", "mongodb", "twilio"],
         "lever": ["cred", "meesho", "genesis"],
         "ashby": ["sarvam"],
     },

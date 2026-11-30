@@ -251,6 +251,13 @@ class AtsScoutAgent(Agent):
         return n
 
 
+def _name_of(x):
+    """Feed fields documented as objects ({'name': 'India'}) sometimes arrive as plain strings ('India')."""
+    if isinstance(x, dict):
+        return str(x.get("name") or x.get("slug") or x.get("alpha2") or "")
+    return str(x or "")
+
+
 class RemoteBoardsAgent(Agent):
     """Remote-job boards with free public feeds (Himalayas, Jobicy, Remote OK, We Work Remotely).
     No accounts: each listing links to the employer's own application page, which ApplyAgent handles.
@@ -290,6 +297,11 @@ class RemoteBoardsAgent(Agent):
     def _offsets(vals):
         out = []
         for v in vals or []:
+            try:                                   # "+5.5", "-8", 5.5
+                out.append(float(str(v).replace("UTC", "").replace("GMT", "").strip()))
+                continue
+            except ValueError:
+                pass
             m = re.search(r"([+-]?\d{1,2})(?::?(\d{2}))?", str(v))
             if m:
                 h = int(m.group(1))
@@ -305,7 +317,7 @@ class RemoteBoardsAgent(Agent):
                 self.log(f"himalayas '{q}': skipped ({e})")
                 continue
             for j in data.get("jobs", []):
-                where = ", ".join(x.get("name", "") for x in (j.get("locationRestrictions") or []))
+                where = ", ".join(_name_of(x) for x in (j.get("locationRestrictions") or []))
                 tz = self._offsets(j.get("timezoneRestrictions"))
                 desc = re.sub("<[^>]+>", " ", _unescape(j.get("description") or j.get("excerpt") or ""))
                 loc = self._keep(j.get("title"), where, desc, tz)
@@ -365,7 +377,15 @@ class RemoteBoardsAgent(Agent):
 
     def work(self):
         boards = self.cfg.get("remote_boards", ["himalayas", "jobicy", "remoteok", "weworkremotely"])
-        res = {b: getattr(self, b)() for b in boards if hasattr(self, b)}
+        res = {}
+        for b in boards:
+            if not hasattr(self, b):
+                continue
+            try:                       # one board changing its feed must not stop the others
+                res[b] = getattr(self, b)()
+            except Exception as e:
+                self.log(f"{b}: skipped ({e.__class__.__name__}: {str(e)[:120]})")
+                res[b] = 0
         self.log("new: " + ", ".join(f"{k} {v}" for k, v in res.items()))
         return f"{sum(res.values())} new"
 
