@@ -237,10 +237,12 @@ async function finishNow(id){if(S.demo)return toast("Runs in the live app");awai
 async function setStage(id,stage){if(S.demo){S.apps.find(a=>a.id===id).stage=stage;return toast("Stage updated")}await api(`/api/applications/${id}/stage`,{method:"POST",body:{stage}});toast("Stage updated")}
 
 async function vInbox(){
-  const cats=["interview","assessment","offer","recruiter","acknowledged","rejected","other"];
+  const cats=["interview","assessment","offer","rejected","acknowledged","recruiter","invite","other"];
+  const ms=S.demo?{accounts:["your Gmail (demo)"],last:null,every:30,start:"",end:""}:await api("/api/mail/status").catch(()=>({accounts:[],last:null}));
+  if(!S.demo&&ms.start)S.emails=await api(`/api/emails?start=${ms.start}&end=${ms.end}`).catch(()=>S.emails);
   const f=S.inboxCat||"";const list=S.emails.filter(e=>!f||e.category===f);
-  const ms=S.demo?{accounts:["your Gmail (demo)"],last:null}:await api("/api/mail/status").catch(()=>({accounts:[],last:null}));
-  const last=ms.last, failed=last&&/login failed|not configured|could not/i.test((last.summary||"")+(last.log||""));
+  const last=ms.last, running=last&&last.status==="running", done=ms.last_done;
+  const failed=done&&/login failed|not configured/i.test(done.summary||"");
   const status=!ms.accounts.length
    ?`<div class="card" style="border-color:var(--warn,#f59e0b)"><h3 style="margin-top:0">Connect Gmail to see replies</h3>
      <div class="sub">JobGrab signs in with a Google <b>App Password</b> (your normal password is never used; revoke it any time at the same Google page), opens the inbox read-only, and keeps only emails about companies you applied to. The App Password is stored in Windows Credential Manager, not in a file.</div>
@@ -249,15 +251,40 @@ async function vInbox(){
      <li>Google shows 16 letters in a yellow box (like <code>abcd efgh ijkl mnop</code>) only once. Paste them below. <b>Not</b> your normal Gmail password — Google no longer accepts it for this.</li>
      <li>Repeat for your second Gmail address (sign in to that account first).</li></ol>
      ${mailForm()}</div>`
-   :`<div class="card row" style="justify-content:space-between;align-items:center"><div><b>Gmail:</b> ${ms.accounts.map(a=>`${esc(a)} <a class="tiny" href="#" onclick="mailRemove('${esc(a)}');return false">remove</a>`).join(" · ")}
-     <div class="tiny ${failed?"bad":""}">${last?`Last check ${fmtDate(last.finished_at||last.started_at)} — ${esc(last.summary||last.status)}`:"Not checked yet"}</div></div>
-     <div class="row"><button class="btn sm" onclick="mailCheck()">Check now</button><details><summary class="btn sm">Add inbox</summary>${mailForm()}</details></div></div>`;
-  $("#view").innerHTML=`<header class="top"><div><h1>Replies inbox</h1><div class="sub">Only emails tied to companies you applied to, or recruiter replies about roles. Everything else in Gmail is ignored and never stored.</div></div></header>
+   :`<div class="card row" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px"><div><b>Gmail:</b> ${ms.accounts.map(a=>`${esc(a)} <a class="tiny" href="#" onclick="mailRemove('${esc(a)}');return false">remove</a>`).join(" · ")}
+     <div class="tiny ${failed?"bad":""}">${running?`Checking now (started ${fmtTime(last.started_at)})…`:""} ${done?`Last check ${fmtDate(done.finished_at)} ${fmtTime(done.finished_at)} — ${esc(done.summary||"")}`:"Not checked yet"} · checks every ${ms.every||30} min</div></div>
+     <div class="row" style="align-items:center;gap:6px"><span class="tiny">From</span><input type="date" id="mStart" value="${esc(ms.start_set||ms.start||"")}">
+       <span class="tiny">to</span><input type="date" id="mEnd" value="${esc(ms.end_set||"")}" placeholder="today">
+       <button class="btn sm" onclick="mailRange()">Apply</button><button class="btn sm" title="Back to the last 30 days" onclick="mailRange(true)">Reset</button>
+       <button class="btn sm" onclick="mailCheck()">Check now</button><details><summary class="btn sm">Add inbox</summary>${mailForm()}</details></div></div>`;
+  $("#view").innerHTML=`<header class="top"><div><h1>Replies inbox</h1><div class="sub">Replies from companies you applied to, interview / assessment / offer mail, recruiter outreach and portal invitations for your kind of role. Job alerts, newsletters and everything else in Gmail are ignored and never stored.</div></div></header>
   ${status}
   <div class="filters"><button class="btn sm ${!f?"pri":""}" onclick="S.inboxCat='';vInbox()">All ${S.emails.length}</button>${cats.map(c=>`<button class="btn sm ${f===c?"pri":""}" onclick="S.inboxCat='${c}';vInbox()">${c} ${S.emails.filter(e=>e.category===c).length}</button>`).join("")}</div>
-  <div class="card" style="padding:0"><table><tbody>${list.map(e=>`<tr><td style="width:110px"><span class="st ${e.category}">${esc(e.category)}</span></td><td><div class="t-title">${esc(e.subject)}</div><div class="t-co">${esc(e.sender)} ${e.title?"· re: "+esc(e.title):""}</div><div class="tiny">${esc(e.snippet)}</div></td><td class="tiny">${fmtDate(e.received_at)}</td></tr>`).join("")||`<tr><td class=empty>${S.demo?"Gmail tracking runs in the live app (IMAP + App Password). Replies land here, classified as interview / assessment / rejection / recruiter.":"No replies yet."}</td></tr>`}</tbody></table></div>`;
+  <div class="card" style="padding:0"><table><tbody>${list.map(e=>`<tr class="clickable" style="cursor:pointer;${e.is_read?"":"font-weight:600"}" onclick="openMail(${esc(JSON.stringify(e.id))})">
+    <td style="width:110px"><span class="st ${e.category}">${esc(e.category)}</span></td>
+    <td><div class="t-title">${esc(e.subject)}</div><div class="t-co">${esc(e.sender)}${e.title?` · re: ${esc(e.company||"")} — ${esc(e.title)}`:""}</div><div class="tiny" style="font-weight:400">${esc((e.snippet||"").slice(0,220))}</div></td>
+    <td class="tiny" style="white-space:nowrap">${fmtDate(e.received_at)}<br>${fmtTime(e.received_at)}</td></tr>`).join("")||`<tr><td class=empty>${S.demo?"Gmail tracking runs in the live app.":"No replies in this date range yet."}</td></tr>`}</tbody></table></div>
+  <div id="mailPane"></div>`;
 }
-
+function fmtTime(v){try{return new Date(v).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})}catch(_){return ""}}
+async function openMail(id){if(S.demo)return toast("Runs in the live app");
+  const e=await api("/api/email?id="+encodeURIComponent(id));const row=S.emails.find(x=>x.id===id);if(row)row.is_read=1;
+  $("#mailPane").innerHTML=`<div class="modal-bg" onclick="if(event.target===this)closeMail()" style="position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;justify-content:flex-end;z-index:50">
+   <div class="card" style="width:min(820px,95vw);height:100vh;overflow:auto;margin:0;border-radius:0">
+    <div class="row" style="justify-content:space-between;align-items:flex-start"><div><span class="st ${e.category}">${esc(e.category)}</span>
+      <h2 style="margin:8px 0">${esc(e.subject)}</h2>
+      <div class="tiny"><b>From:</b> ${esc(e.sender)}<br><b>To:</b> ${esc(e.to_addr||e.account||"")}<br><b>Date:</b> ${fmtDate(e.received_at)} ${fmtTime(e.received_at)}
+      ${e.title?`<br><b>About your application:</b> ${esc(e.company||"")} — ${esc(e.title)}`:""}</div></div>
+     <div class="row">${e.gmail_link?`<a class="btn sm pri" target="_blank" rel="noopener" href="${esc(e.gmail_link)}">Open in Gmail</a>`:""}<button class="btn sm" onclick="closeMail()">Close</button></div></div>
+    <hr><div style="white-space:pre-wrap;line-height:1.55;font-size:14px">${linkify(e.body||e.snippet||"(no text)")}</div></div></div>`;
+  document.addEventListener("keydown",mailEsc);
+}
+function mailEsc(ev){if(ev.key==="Escape")closeMail()}
+function closeMail(){$("#mailPane").innerHTML="";document.removeEventListener("keydown",mailEsc);vInbox()}
+async function mailRange(reset){if(S.demo)return toast("Runs in the live app");
+  const body=reset?{start_date:"",end_date:""}:{start_date:$("#mStart").value,end_date:$("#mEnd").value};
+  try{await api("/api/mail/range",{method:"POST",body});toast(reset?"Showing the last 30 days — fetching":"Date range saved — fetching that period from Gmail");vInbox();setTimeout(vInbox,30000)}
+  catch(e){toast(e.message.split(" — ").pop())}}
 function mailForm(){return `<div class="row" style="margin-top:8px"><input id="mUser" placeholder="you@gmail.com" style="min-width:220px">
   <input id="mPass" type="password" placeholder="16-letter App Password" style="min-width:200px" autocomplete="off">
   <button class="btn sm pri" onclick="mailSave()">Connect</button></div><div id="mErr" class="tiny" style="color:var(--bad,#f87171);margin-top:6px;max-width:760px"></div>`}
@@ -267,7 +294,7 @@ async function mailSave(){if(S.demo)return toast("Runs in the live app");
   $("#mErr").textContent="Checking with Google…";
   try{const r=await api("/api/mail/account",{method:"POST",body:{user:$("#mUser").value,app_password:$("#mPass").value}});toast(r.message);setTimeout(vInbox,1500)}
   catch(e){const m=(e.message||"Could not connect").replace(/^[^—]*?\d{3}[^—]*— /,"");$("#mErr").textContent=m;toast("Gmail not connected")}}
-async function mailCheck(){if(S.demo)return toast("Runs in the live app");await api("/api/mail/check",{method:"POST",body:{}});toast("Checking Gmail — new replies appear in a minute");setTimeout(async()=>{S.emails=await api("/api/emails");vInbox()},45000)}
+async function mailCheck(){if(S.demo)return toast("Runs in the live app");await api("/api/mail/check",{method:"POST",body:{}});toast("Checking Gmail — new replies appear in a minute");setTimeout(vInbox,45000)}
 async function mailRemove(u){if(!confirm(`Disconnect ${u}? The App Password is deleted from this PC.`))return;await api("/api/mail/remove",{method:"POST",body:{user:u}});vInbox()}
 
 async function vBank(){
@@ -303,6 +330,9 @@ function prepHtml(j,p){
   <h3>Research before the call</h3><ul>${p.research.map(r=>`<li>${esc(r)}</li>`).join("")}</ul>`;
 }
 
+async function fetchJd(id){if(S.demo)return toast("Runs in the live app");
+  await api("/api/enrich",{method:"POST",body:{job_ids:[id]}});toast("Fetching the description — the score updates in about a minute");
+  setTimeout(()=>{openJob(id);refresh()},45000)}
 async function openJob(id){
   const j=await api("/api/jobs/"+encodeURIComponent(id));const b=j.score_breakdown||{};
   const comp=[["Skills match",b.skills,"45%"],["Title & seniority",b.title_fit,"20%"],["Location preference",b.location,"15%"],["Pay vs ₹50L target",b.compensation,"15%"],["Domain edge",b.domain_edge,"5%"]];
@@ -317,7 +347,9 @@ async function openJob(id){
   <div data-t="fit"><div class="bars">${comp.map(([l,v,w])=>`<div class="b"><span>${l} <span class=tiny>${w}</span></span><div class="track"><div class="fill" style="width:${v||0}%;background:${v>=75?"var(--good)":v>=50?"var(--warn)":"var(--bad)"}"></div></div><span class="tiny">${v??"—"}</span></div>`).join("")}</div>
    ${j.notes&&j.notes.startsWith("auto-apply")?`<div class="banner" style="margin-top:10px;${j.notes.includes(": yes")?"background:#12361d;border-color:#2a6b3b;color:#7ee2a0":""}">${esc(j.notes)}</div>`:""}
    ${b.years_penalty?`<div class="banner" style="margin-top:10px">−${b.years_penalty}: JD asks for more years than your resume shows.</div>`:""}
-   ${!b.jd_known?`<div class="banner" style="margin-top:10px">Full JD not fetched yet: skills are scored neutral (50). The enrich agent pulls it on the next cycle.</div>`:""}
+   ${!b.jd_known?`<div class="banner" style="margin-top:10px">Full JD not fetched yet, so skills are scored neutral (50).
+     ${j.jd_note?`<br><span class="tiny">Last attempt${j.jd_tries?` (${j.jd_tries}/3)`:""}: ${esc(j.jd_note)}</span>`:`<br><span class="tiny">Checked every 3 hours (page data) and at 9:00 / 18:00 (browser).</span>`}
+     <div style="margin-top:8px"><button class="btn sm" onclick="fetchJd('${esc(j.id)}')">Fetch JD now</button></div></div>`:""}
    <h3>You match</h3>${(j.matched||[]).map(s=>`<span class="pill m">${esc(s)}</span>`).join("")||"<span class=tiny>—</span>"}
    <h3>Gaps the JD names</h3>${(j.gaps||[]).map(s=>`<span class="pill g">${esc(s)}</span>`).join("")||"<span class=tiny>none detected</span>"}
    ${j.salary_is_estimate?`<h3>Pay</h3><div class="tiny">Not posted. ₹${j.est_salary_lpa_low}–${j.est_salary_lpa_high}L is an estimate from company tier × seniority × location. Ask the recruiter for the band on the first call.</div>`:""}</div>

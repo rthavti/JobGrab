@@ -12,6 +12,8 @@
 Orchestrator.cycle() runs them in order; the scheduler calls it at 09:00 and 18:00 IST.
 """
 import email
+import threading
+import email.policy
 import hashlib
 import imaplib
 import json
@@ -423,41 +425,127 @@ class LivenessAgent(Agent):
 
 
 class EnrichAgent(Agent):
+    """Fetches full job descriptions. Order: the standard JobPosting data block (JSON-LD) that job pages publish
+    for Google, over plain HTTP (no browser window); then the page in a browser (visible for portals that block
+    hidden browsers); then the portal's description element. Highest-scoring jobs first; gives up after 3 tries."""
     name = "enrich"
+    BLOCKED = re.compile(r"access denied|you don't have permission|just a moment|verify(ing)? you are human|"
+                         r"captcha|unusual traffic|request blocked", re.I)
 
-    def work(self, limit=60):
-        todo = db.rows("SELECT id, source, url FROM jobs WHERE (description IS NULL OR description='') "
-                       "AND status NOT IN ('skipped') ORDER BY first_seen DESC LIMIT ?", (limit,))
-        by_portal = {}
-        for j in todo:
-            by_portal.setdefault(j["source"], []).append(j)
-        done = 0
-        for portal, jobs in by_portal.items():
-            ctx_name = portal if portal in PORTALS else "ats"        # company sites, Lever, Workable, web finds
-            with portal_context(ctx_name, headless=True) as ctx:
-                page = ctx.new_page()
-                for j in jobs:
-                    try:
-                        page.goto(j["url"], timeout=40000, wait_until="domcontentloaded")
-                        human_pause(2, 4)
-                        if CLOSED_RE.search(page.inner_text("body")[:6000]):
-                            db.exec_("UPDATE jobs SET status='closed', notes='Posting closed' WHERE id=?", (j["id"],))
-                            continue
-                        desc = ""
-                        for s in (PORTALS[portal]["desc"] if portal in PORTALS else
-                                  ["[class*=description]", "#job-details", "#content", "article", "main"]):
-                            el = page.query_selector(s)
-                            if el:
-                                desc = el.inner_text().strip()
-                                break
-                        if not desc:
-                            desc = page.inner_text("main")[:15000] if page.query_selector("main") else ""
-                        if desc:
-                            db.exec_("UPDATE jobs SET description=? WHERE id=?", (desc[:20000], j["id"]))
-                            done += 1
-                    except Exception as e:
-                        self.log(f"{j['id']}: {e}")
-        return f"enriched {done}/{len(todo)}"
+    def work(self, limit=80, browser=True, job_ids=None):
+        if job_ids:
+            todo = [db.one("SELECT id, source, url, apply_url, title FROM jobs WHERE id=?", (i,)) for i in job_ids]
+            todo = [t for t in todo if t]
+        else:
+            todo = db.rows("SELECT id, source, url, apply_url, title FROM jobs WHERE (description IS NULL OR description='') "
+                           "AND status NOT IN ('skipped','closed') AND COALESCE(jd_tries,0) < 3 "
+                           "ORDER BY COALESCE(score,0) DESC, first_seen DESC LIMIT ?", (limit,))
+        done, need_browser = 0, []
+        for j in todo:                                     # 1) HTTP + JSON-LD: fast, no window
+            desc = self._http_jd(j["url"])
+            if desc:
+                self._save(j, desc, "jd: job page data")
+                done += 1
+            else:
+                need_browser.append(j)
+        if browser and need_browser:
+            by_portal = {}
+            for j in need_browser:
+                by_portal.setdefault(j["source"] if j["source"] in PORTALS else "ats", []).append(j)
+            headed = set(self.cfg.get("scan_headed", ["naukri", "linkedin", "indeed"]))
+            for portal, jobs in by_portal.items():
+                with portal_context(portal, headless=portal not in headed) as ctx:
+                    page = ctx.new_page()
+                    for j in jobs:
+                        done += self._browser_jd(page, portal, j)
+        elif need_browser:
+            for j in need_browser:
+                self._fail(j, "not in the page data; the browser pass at the next 9:00 / 18:00 run will try", count=False)
+        return f"fetched {done}/{len(todo)} descriptions"
+
+    def _save(self, j, desc, how):
+        db.exec_("UPDATE jobs SET description=?, jd_note=? WHERE id=?", (desc[:20000], how, j["id"]))
+
+    def _fail(self, j, why, count=True):
+        db.exec_("UPDATE jobs SET jd_note=?, jd_tries=COALESCE(jd_tries,0)+? WHERE id=?", (why, 1 if count else 0, j["id"]))
+
+    def _http_jd(self, url):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                                       "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+                                                       "Accept-Language": "en-IN,en;q=0.9"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                html = r.read(3_000_000).decode("utf-8", "ignore")
+        except Exception:
+            return ""
+        return jsonld_description(html)
+
+    def _browser_jd(self, page, portal, j):
+        try:
+            page.goto(j["url"], timeout=40000, wait_until="domcontentloaded")
+            try:
+                page.wait_for_load_state("networkidle", timeout=8000)
+            except Exception:
+                pass
+            body = page.inner_text("body")[:6000] if page.query_selector("body") else ""
+            if self.BLOCKED.search(body) or self.BLOCKED.search(page.title() or ""):
+                self._fail(j, f"{PORTALS.get(portal, {}).get('name', portal)} blocked the automated browser — open the posting")
+                return 0
+            if CLOSED_RE.search(body):
+                db.exec_("UPDATE jobs SET status='closed', notes='Posting closed', jd_note='posting closed' WHERE id=?", (j["id"],))
+                return 0
+            desc = jsonld_description(page.content())
+            if not desc:
+                sels = (PORTALS[portal]["desc"] if portal in PORTALS else []) + [
+                    "[class*=JDC__dang-inner-html]", "[class*=job-desc]", "section[class*=job-desc]", "#jobDescriptionText",
+                    ".jobs-description__content", ".show-more-less-html__markup", "[class*=jobDescription]",
+                    "[class*=job_description]", "[data-testid*=description i]", "[class*=description]", "#job-details",
+                    "article", "main"]
+                for sel in sels:
+                    el = page.query_selector(sel)
+                    if el:
+                        t = el.inner_text().strip()
+                        if len(t) > 200:
+                            desc = t
+                            break
+            if desc and len(desc) > 200 and not self.BLOCKED.search(desc[:500]):
+                self._save(j, desc, "jd: posting page")
+                return 1
+            if re.search(r"sign in|log in|login", body[:1500], re.I) and is_logged_out(page, portal):
+                self._fail(j, f"{PORTALS.get(portal, {}).get('name', portal)} wants a login to show the JD — Finish login once")
+            else:
+                self._fail(j, "description not found on the page — open the posting")
+            return 0
+        except Exception as e:
+            self._fail(j, f"page did not load ({e.__class__.__name__})")
+            return 0
+
+
+def jsonld_description(html):
+    """Description from <script type="application/ld+json"> JobPosting blocks (published for Google Jobs)."""
+    for m in re.finditer(r'<script[^>]+application/ld\+json[^>]*>(.*?)</script>', html or "", re.S | re.I):
+        try:
+            data = json.loads(m.group(1).strip())
+        except Exception:
+            continue
+        stack = data if isinstance(data, list) else [data]
+        while stack:
+            d = stack.pop()
+            if isinstance(d, dict):
+                if "@graph" in d:
+                    stack.extend(d["@graph"] if isinstance(d["@graph"], list) else [d["@graph"]])
+                t = d.get("@type")
+                if (t == "JobPosting" or (isinstance(t, list) and "JobPosting" in t)) and d.get("description"):
+                    txt = _unescape(str(d["description"]))              # often HTML-escaped HTML
+                    txt = re.sub(r"(?i)<br\s*/?>|</(p|li|div|h\d)>|<li[^>]*>", "\n", txt)
+                    txt = _unescape(re.sub(r"<[^>]+>", " ", txt))
+                    txt = re.sub(r"[ \t\xa0]+", " ", txt)
+                    txt = re.sub(r"\n\s*\n\s*\n+", "\n\n", txt).strip()
+                    if len(txt) > 200:
+                        return txt
+            elif isinstance(d, list):
+                stack.extend(d)
+    return ""
 
 
 class ScoreAgent(Agent):
@@ -1533,7 +1621,7 @@ CATEGORIES = [
     ("assessment", r"assessment|assignment|coding test|hackerrank|codility|take-home|test link"),
     ("offer", r"offer letter|pleased to offer|compensation details|offer of employment"),
     ("rejected", r"unfortunately|not moving forward|regret to inform|other candidates|not been selected|position has been filled"),
-    ("recruiter", r"your profile|opportunity|are you open|exploring|reach out|recruiter|talent acquisition"),
+    ("recruiter", r"your profile|opportunity|are you open|exploring|reach(ing)? out|recruiter|talent acquisition"),
     ("acknowledged", r"application received|thank you for applying|we have received|successfully applied"),
 ]
 STAGE_FROM = {"interview": "interview", "assessment": "assessment", "offer": "offer", "rejected": "rejected"}
@@ -1585,15 +1673,24 @@ class MailAgent(Agent):
         except Exception as e:
             return False, f"could not reach Gmail ({e.__class__.__name__}) — check your internet connection"
 
+    _lock = threading.Lock()
+
     def work(self, days=None):
-        if days is None:      # first run after connecting: look back 30 days, then 14
-            days = 30 if not db.one("SELECT 1 FROM emails LIMIT 1") else 14
+        if not MailAgent._lock.acquire(blocking=False):
+            return "a Gmail check is already running"
+        try:
+            return self._work(days)
+        finally:
+            MailAgent._lock.release()
+
+    def _work(self, days=None):
         accts = self.accounts()
         if not accts:
-            return "Gmail not configured (set JOBGRAB_GMAIL_USER / JOBGRAB_GMAIL_APP_PASSWORD in .env)"
+            return "Gmail not configured — connect it on the Replies inbox page"
+        start, end = mail_range(self.cfg, days)
         own = {u.lower() for u, _ in accts} | {(self.cfg["answers"].get("email") or "").lower()} - {""}
         apps = db.rows("SELECT a.id aid, j.id jid, j.company, j.title FROM applications a JOIN jobs j ON j.id=a.job_id "
-                       "WHERE a.result IN ('applied','dry_run')")
+                       "WHERE a.result IN ('applied','dry_run') ORDER BY a.id DESC")
         companies = {}
         for a in apps:
             for tok in _company_tokens(a["company"]):
@@ -1601,50 +1698,152 @@ class MailAgent(Agent):
         total = []
         for user, pw in accts:
             try:
-                n = self._read_inbox(user, pw, days, own, companies)
-                total.append(f"{user}: {n}")
+                n = self._read_inbox(user, pw, start, end, own, companies)
+                total.append(f"{user}: {n} new")
             except imaplib.IMAP4.error as e:
-                self.log(f"{user}: login failed ({e}) — check the App Password")
+                self.log(f"{user}: login failed ({e}) — reconnect it on the Replies inbox page")
                 total.append(f"{user}: login failed")
-        return "stored " + ", ".join(total)
+        return f"{start:%d %b}–{end:%d %b}: " + ", ".join(total)
 
-    def _read_inbox(self, user, pw, days, own, companies):
-        m = imaplib.IMAP4_SSL("imap.gmail.com")
+    HDR = "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM TO SUBJECT DATE LIST-UNSUBSCRIBE PRECEDENCE)])"
+
+    def _read_inbox(self, user, pw, start, end, own, companies):
+        m = imaplib.IMAP4_SSL("imap.gmail.com", timeout=60)
         m.login(user, pw)
         m.select("INBOX", readonly=True)
-        since = (datetime.now() - timedelta(days=days)).strftime("%d-%b-%Y")
-        _, ids = m.search(None, f'(SINCE "{since}")')
+        crit = f'(SINCE "{_imap_date(start)}" BEFORE "{_imap_date(end + timedelta(days=1))}")'
+        _, ids = m.search(None, crit)
+        nums = ids[0].split()[-3000:]
         stored = 0
-        for num in ids[0].split()[-1500:]:
-            _, data = m.fetch(num, "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM SUBJECT DATE)] BODY.PEEK[TEXT]<0.3000>)")
-            parts = [x for x in data if isinstance(x, tuple)]
-            if not parts:
-                continue
-            hdr = email.message_from_bytes(parts[0][1])
-            body = parts[1][1].decode("utf-8", "ignore") if len(parts) > 1 else ""
-            mid = hdr.get("Message-ID") or f"{user}:{num.decode()}@local"
-            if db.one("SELECT 1 FROM emails WHERE id=?", (mid,)):
-                continue  # same message seen via the other inbox (forwarding) — store once
-            sender, subject = _h(hdr.get("From")), _h(hdr.get("Subject"))
-            if any(o in sender.lower() for o in own):
-                continue  # your own sent mail / self-forwards
-            blob = f"{sender} {subject} {body}".lower()
-            hit = next((a for tok, a in companies.items() if tok in blob), None)
-            cat = next((c for c, rx in CATEGORIES if re.search(rx, blob, re.I)), None)
-            if not hit and cat not in ("recruiter", "interview", "assessment"):
-                continue  # not job-related: never stored
-            if not hit and not re.search(r"devops|platform|sre|engineer|role|position|job", blob):
-                continue
-            snippet = re.sub(r"\s+", " ", re.sub("<[^>]+>", " ", body))[:400]
-            db.exec_("INSERT OR IGNORE INTO emails (id, job_id, application_id, received_at, sender, subject, snippet, category, company_guess) "
-                     "VALUES (?,?,?,?,?,?,?,?,?)",
-                     (mid, hit["jid"] if hit else None, hit["aid"] if hit else None, _date(hdr.get("Date")), sender,
-                      f"[{user.split('@')[0]}] {subject}", snippet, cat or "other", hit["company"] if hit else ""))
-            if hit and cat in STAGE_FROM:
-                db.exec_("UPDATE applications SET stage=? WHERE id=?", (STAGE_FROM[cat], hit["aid"]))
-            stored += 1
+        for i in range(0, len(nums), 200):           # headers in batches: one round trip per 200 messages
+            chunk = nums[i:i + 200]
+            _, data = m.fetch(b",".join(chunk).decode(), self.HDR)
+            for part in data:
+                if not isinstance(part, tuple):
+                    continue
+                num = part[0].split()[0]
+                hdr = email.message_from_bytes(part[1])
+                mid = (hdr.get("Message-ID") or f"<{user}:{num.decode()}@local>").strip()
+                if db.one("SELECT 1 FROM emails WHERE id=?", (mid,)):
+                    continue
+                sender, subject = _h(hdr.get("From")), _h(hdr.get("Subject"))
+                if any(o and o in sender.lower() for o in own):
+                    continue
+                bulk = bool(hdr.get("List-Unsubscribe")) or (hdr.get("Precedence") or "").lower() in ("bulk", "list")
+                verdict = classify_mail(sender, subject, "", bulk, companies, full=False)
+                if not verdict["candidate"]:
+                    continue
+                _, full = m.fetch(num, "(BODY.PEEK[])")
+                raw = next((x[1] for x in full if isinstance(x, tuple)), b"")
+                msg = email.message_from_bytes(raw, policy=email.policy.default)
+                body = _body_text(msg)
+                verdict = classify_mail(sender, subject, body, bulk, companies)
+                if not verdict["keep"]:
+                    continue
+                hit, cat = verdict["hit"], verdict["category"]
+                snippet = re.sub(r"\s+", " ", body)[:400]
+                db.exec_("INSERT OR IGNORE INTO emails (id, job_id, application_id, received_at, sender, subject, snippet, "
+                         "category, company_guess, account, to_addr, body, gmail_link) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                         (mid, hit["jid"] if hit else None, hit["aid"] if hit else None, _date(hdr.get("Date")), sender,
+                          subject or "(no subject)", snippet, cat, hit["company"] if hit else "", user,
+                          _h(hdr.get("To")), body[:60000], _gmail_link(user, mid)))
+                if hit and cat in STAGE_FROM:
+                    db.exec_("UPDATE applications SET stage=? WHERE id=?", (STAGE_FROM[cat], hit["aid"]))
+                stored += 1
         m.logout()
         return stored
+
+
+# bulk job alerts / newsletters: never "replies"
+ALERT_RE = re.compile(r"jobs? matching|matching (your|job) alert|job alert|jobs? (for|recommended for) you|recommended jobs|"
+                      r"new jobs|\d+\+? (new )?jobs|jobs you may|top jobs|similar jobs|people are hiring|newsletter|"
+                      r"webinar|weekly digest|daily digest|profile views?|who viewed your profile|apply now to|is hiring", re.I)
+INVITE_RE = re.compile(r"invited to apply|invites? you to apply|invitation to apply|recruiter (has )?(viewed|shortlisted)|"
+                       r"shortlisted (you|your profile)", re.I)
+ROLE_RE = re.compile(r"devops|devsecops|\bsre\b|site reliability|platform|cloud|infrastructure|release|build (and|&) release|"
+                     r"ci/?cd|kubernetes|automation|engineering (manager|lead|head)|forward deployed|mlops", re.I)
+
+
+def classify_mail(sender, subject, body, bulk, companies, full=True):
+    """Decides whether an email is a reply about your job search. Headers-only call (body="") pre-filters;
+    the full call decides. Returns candidate / keep / hit / category."""
+    head = f"{sender} {subject}"
+    hit = next((a for tok, a in companies.items() if re.search(rf"\b{re.escape(tok)}\b", head, re.I)), None)
+    text = f"{subject}\n{body}"
+    cat = next((c for c, rx in CATEGORIES if re.search(rx, text, re.I)), None)
+    alert = ALERT_RE.search(subject or "")
+    invite = INVITE_RE.search(subject or "") or INVITE_RE.search(body[:2000] if body else "")
+    relevant = ROLE_RE.search(text)
+    candidate = bool(hit) or (not alert and (cat is not None or invite or (not bulk and relevant)))
+    if not full:
+        return {"candidate": candidate}
+    keep, category = False, cat or "other"
+    if hit and cat is None:
+        # no reply wording at all: only trust mail from the company's own domain (visaservices.in is not Visa)
+        dom = (re.search(r"@([\w.-]+)", sender or "") or [None, ""])[1].lower()
+        tok = next((t for t, a in companies.items() if a is hit and re.search(rf"\b{re.escape(t)}\b", head, re.I)), "")
+        if not (tok and tok in dom.split(".")) or bulk or alert:
+            hit = None
+            keep = False
+        else:
+            keep = True
+    elif hit:
+        keep = not alert
+    elif alert:
+        keep = False
+    elif invite and relevant:
+        keep, category = True, "invite"
+    elif cat in ("interview", "assessment", "offer"):
+        keep = bool(relevant) or not bulk
+    elif cat == "recruiter" and relevant and not bulk:
+        keep = True
+    return {"candidate": candidate, "keep": keep, "hit": hit, "category": category}
+
+
+_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+
+def _imap_date(d):
+    """IMAP wants English month names whatever the Windows language is."""
+    return f"{d.day:02d}-{_MONTHS[d.month - 1]}-{d.year}"
+
+
+def mail_range(cfg, days=None):
+    """(start, end) dates for fetching and showing mail: Settings dates, else the last 30 days."""
+    mc = cfg.get("mail") or {}
+    today = datetime.now().date()
+    try:
+        start = datetime.strptime(mc.get("start_date") or "", "%Y-%m-%d").date()
+    except ValueError:
+        start = today - timedelta(days=days or 30)
+    try:
+        end = datetime.strptime(mc.get("end_date") or "", "%Y-%m-%d").date()
+    except ValueError:
+        end = today
+    return (start, end) if start <= end else (end, start)
+
+
+def _body_text(msg):
+    """Readable text of an email: the plain part, else the HTML part reduced to text (no HTML is ever rendered)."""
+    try:
+        part = msg.get_body(preferencelist=("plain", "html"))
+        content = part.get_content() if part else ""
+        if part is not None and part.get_content_type() == "text/plain" and not content.strip():
+            part = msg.get_body(preferencelist=("html",))      # empty plain part: use the HTML version
+            content = part.get_content() if part else ""
+        if part is not None and part.get_content_type() == "text/html":
+            content = re.sub(r"(?is)<(script|style|head)[^>]*>.*?</\1>", " ", content)
+            content = re.sub(r"(?i)<br\s*/?>|</(p|div|tr|li|h\d)>", "\n", content)
+            content = _unescape(re.sub(r"<[^>]+>", " ", content))
+        content = re.sub(r"[ \t\xa0]+", " ", content)
+        return re.sub(r"\n\s*\n\s*\n+", "\n\n", content).strip()
+    except Exception:
+        return ""
+
+
+def _gmail_link(user, mid):
+    return ("https://mail.google.com/mail/?authuser=" + urllib.parse.quote(user) +
+            "#search/rfc822msgid%3A" + urllib.parse.quote(mid.strip("<>"), safe=""))
 
 
 def mail_addresses():

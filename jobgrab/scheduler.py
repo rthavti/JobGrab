@@ -5,7 +5,7 @@ import time
 from datetime import datetime, timedelta
 
 from . import config, db
-from .agents import AtsScoutAgent, MailAgent, Orchestrator, RemoteBoardsAgent, ScoreAgent
+from .agents import AtsScoutAgent, EnrichAgent, MailAgent, Orchestrator, RemoteBoardsAgent, ScoreAgent
 
 _busy = threading.Lock()
 
@@ -69,7 +69,9 @@ def _tick():
         # lightweight interim scouting (no browser) + mail
         last_ats = _last("scout:ats")
         if not last_ats or datetime.now(last_ats.tzinfo) - last_ats > timedelta(hours=cfg["schedule"]["scout_every_hours"]):
-            threading.Thread(target=lambda: (AtsScoutAgent(cfg).run(), RemoteBoardsAgent(cfg).run(), ScoreAgent(cfg).run()), daemon=True).start()
+            threading.Thread(target=lambda: (AtsScoutAgent(cfg).run(), RemoteBoardsAgent(cfg).run(),
+                                             EnrichAgent(cfg).run(limit=150, browser=False), ScoreAgent(cfg).run()),
+                             daemon=True).start()
         last_mail = _last("mail")
         if not last_mail or datetime.now(last_mail.tzinfo) - last_mail > timedelta(minutes=cfg["schedule"]["mail_every_minutes"]):
             threading.Thread(target=lambda: MailAgent(cfg).run(), daemon=True).start()

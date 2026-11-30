@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   description TEXT, skills TEXT, company_type TEXT,
   score REAL, score_breakdown TEXT, gaps TEXT, matched TEXT,
   status TEXT DEFAULT 'new',       -- new | shortlisted | queued | applied | needs_manual | skipped | failed
-  first_seen TEXT, last_seen TEXT, notes TEXT
+  first_seen TEXT, last_seen TEXT, notes TEXT, jd_tries INTEGER DEFAULT 0, jd_note TEXT
 );
 CREATE TABLE IF NOT EXISTS applications (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS applications (
 CREATE TABLE IF NOT EXISTS emails (
   id TEXT PRIMARY KEY,             -- Message-ID
   job_id TEXT, application_id INTEGER, received_at TEXT, sender TEXT, subject TEXT,
-  snippet TEXT, category TEXT, company_guess TEXT, is_read INTEGER DEFAULT 0
+  snippet TEXT, category TEXT, company_guess TEXT, is_read INTEGER DEFAULT 0,
+  account TEXT, to_addr TEXT, body TEXT, gmail_link TEXT
 );
 CREATE TABLE IF NOT EXISTS runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -75,6 +76,18 @@ def tx():
             _con.execute("UPDATE applications SET result='unverified', mode='unverified', "
                          "detail='Not confirmed by the site (older JobGrab) — check or re-apply' "
                          "WHERE result='applied' AND detail IN ('One-click apply confirmed','Submitted')")
+            # v1.2.12: emails stored by v1.2.8–1.2.11 had headers and body swapped; drop and re-fetch them
+            if _con.execute("PRAGMA user_version").fetchone()[0] < 2:
+                cols = {r[1] for r in _con.execute("PRAGMA table_info(emails)")}
+                for c in ("account", "to_addr", "body", "gmail_link"):
+                    if c not in cols:
+                        _con.execute(f"ALTER TABLE emails ADD COLUMN {c} TEXT")
+                _con.execute("DELETE FROM emails")
+                _con.execute("PRAGMA user_version=2")
+            jcols = {r[1] for r in _con.execute("PRAGMA table_info(jobs)")}
+            for c, t in (("jd_tries", "INTEGER DEFAULT 0"), ("jd_note", "TEXT")):
+                if c not in jcols:
+                    _con.execute(f"ALTER TABLE jobs ADD COLUMN {c} {t}")
             # stage only means something for real submissions
             _con.execute("UPDATE applications SET stage=NULL WHERE result!='applied' AND stage='applied'")
             # titles/companies scraped as cp1252 mojibake ("â€”" for "—")

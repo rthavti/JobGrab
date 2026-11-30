@@ -1,4 +1,5 @@
 """Configuration: defaults merged with data/config.json (editable from the UI)."""
+import copy
 import json
 import os
 from datetime import timedelta, timezone
@@ -16,6 +17,7 @@ for d in (BROWSER_DIR, SHOTS_DIR):
 
 DEFAULTS = {
     "timezone": "Asia/Kolkata",
+    "mail": {"start_date": "", "end_date": ""},   # Replies inbox range (YYYY-MM-DD); empty = last 30 days / today
     "schedule": {"morning": "09:00", "evening": "18:00", "mail_every_minutes": 30,
                  "scout_every_hours": 3},
     "target": {
@@ -88,7 +90,7 @@ DEFAULTS = {
 
 
 def _merge(base, over):
-    out = dict(base)
+    out = copy.deepcopy(base)          # never hand out references into DEFAULTS (edits would change the defaults)
     for k, v in (over or {}).items():
         out[k] = _merge(base[k], v) if isinstance(v, dict) and isinstance(base.get(k), dict) else v
     return out

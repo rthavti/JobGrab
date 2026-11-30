@@ -156,10 +156,24 @@ class H(BaseHTTPRequestHandler):
                     "SELECT a.*, j.title, j.company, j.city, j.score, j.url FROM applications a JOIN jobs j ON j.id=a.job_id "
                     "ORDER BY a.id DESC LIMIT 500"))
             if p == "/api/emails":
-                cat = qs.get("category")
-                sql = "SELECT e.*, j.title FROM emails e LEFT JOIN jobs j ON j.id=e.job_id"
-                return self._send(200, db.rows(sql + (" WHERE e.category=?" if cat else "") + " ORDER BY received_at DESC LIMIT 500",
-                                               (cat,) if cat else ()))
+                from .agents import mail_range
+                start, end = mail_range(config.load())
+                start, end = qs.get("start") or start.isoformat(), qs.get("end") or end.isoformat()
+                where, args = ["substr(e.received_at,1,10) BETWEEN ? AND ?"], [start, end]
+                if qs.get("category"):
+                    where.append("e.category=?")
+                    args.append(qs["category"])
+                sql = ("SELECT e.id, e.job_id, e.application_id, e.received_at, e.sender, e.subject, e.snippet, e.category, "
+                       "e.company_guess, e.is_read, e.account, j.title, j.company FROM emails e LEFT JOIN jobs j ON j.id=e.job_id "
+                       "WHERE " + " AND ".join(where) + " ORDER BY received_at DESC LIMIT 1000")
+                return self._send(200, db.rows(sql, args))
+            if p == "/api/email":
+                row = db.one("SELECT e.*, j.title, j.company, j.url job_url FROM emails e LEFT JOIN jobs j ON j.id=e.job_id "
+                             "WHERE e.id=?", (qs.get("id") or "",))
+                if not row:
+                    return self._send(404, {"error": "email not found"})
+                db.exec_("UPDATE emails SET is_read=1 WHERE id=?", (row["id"],))
+                return self._send(200, dict(row))
             if p == "/api/answer-bank":
                 from . import questions
                 return self._send(200, {"questions": questions.answer_bank(), "ready": questions.ready_jobs()})
@@ -168,7 +182,17 @@ class H(BaseHTTPRequestHandler):
                 accts = [u for u, _ in MailAgent.accounts()]
                 last = db.one("SELECT started_at, finished_at, status, summary, log FROM runs WHERE agent='mail' "
                               "ORDER BY id DESC LIMIT 1")
+                from .agents import mail_range
+                cfg = config.load()
+                start, end = mail_range(cfg)
+                done = db.one("SELECT finished_at, summary FROM runs WHERE agent='mail' AND finished_at IS NOT NULL "
+                              "ORDER BY id DESC LIMIT 1")
                 return self._send(200, {"accounts": accts, "vault": vault.backend(), "last": dict(last) if last else None,
+                                        "last_done": dict(done) if done else None,
+                                        "every": cfg["schedule"].get("mail_every_minutes", 30),
+                                        "start": start.isoformat(), "end": end.isoformat(),
+                                        "start_set": (cfg.get("mail") or {}).get("start_date", ""),
+                                        "end_set": (cfg.get("mail") or {}).get("end_date", ""),
                                         "stored": db.one("SELECT COUNT(*) n FROM emails")["n"]})
             if p == "/api/runs":
                 return self._send(200, db.rows("SELECT * FROM runs ORDER BY id DESC LIMIT 100"))
@@ -254,6 +278,34 @@ class H(BaseHTTPRequestHandler):
                 except Exception:
                     pass
                 set_mail_addresses([a for a in mail_addresses() if a != user])
+                return self._send(200, {"ok": True})
+            if p == "/api/enrich":
+                from .agents import EnrichAgent
+                ids = [str(i) for i in (body.get("job_ids") or [])][:20]
+                if not ids:
+                    return self._send(400, {"error": "job_ids required"})
+                db.exec_(f"UPDATE jobs SET jd_tries=0 WHERE id IN ({','.join('?' * len(ids))})", ids)
+
+                def _go():
+                    EnrichAgent(config.load()).run(job_ids=ids)
+                    ScoreAgent(config.load()).run()
+                threading.Thread(target=_go, daemon=True).start()
+                return self._send(202, {"started": len(ids)})
+            if p == "/api/mail/range":
+                def _d(v):
+                    v = (v or "").strip()
+                    if v and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
+                        raise ValueError(v)
+                    return v
+                try:
+                    start, end = _d(body.get("start_date")), _d(body.get("end_date"))
+                except ValueError as e:
+                    return self._send(400, {"error": f"dates must look like 2026-11-01 (got {e})"})
+                cfg = config.load()
+                cfg.setdefault("mail", {}).update({"start_date": start, "end_date": end})
+                config.save(cfg)
+                from .agents import MailAgent
+                threading.Thread(target=lambda: MailAgent(config.load()).run(), daemon=True).start()
                 return self._send(200, {"ok": True})
             if p == "/api/mail/check":
                 from .agents import MailAgent
