@@ -88,11 +88,16 @@ def tx():
             for c, t in (("jd_tries", "INTEGER DEFAULT 0"), ("jd_note", "TEXT")):
                 if c not in jcols:
                     _con.execute(f"ALTER TABLE jobs ADD COLUMN {c} {t}")
+            # v1.2.14: JD finder works on unknown layouts now — give every job without a JD fresh tries
+            if _con.execute("PRAGMA user_version").fetchone()[0] < 3:
+                _con.execute("UPDATE jobs SET jd_tries=0 WHERE description IS NULL OR description=''")
+                _con.execute("PRAGMA user_version=3")
             # stage only means something for real submissions
             _con.execute("UPDATE applications SET stage=NULL WHERE result!='applied' AND stage='applied'")
             # titles/companies scraped as cp1252 mojibake ("â€”" for "—")
             for col in ("title", "company"):
-                for r in _con.execute(f"SELECT id, {col} v FROM jobs WHERE {col} LIKE '%â€%' OR {col} LIKE '%Ã%'").fetchall():
+                for r in _con.execute(f"SELECT id, {col} v FROM jobs WHERE {col} LIKE '%â€%' OR {col} LIKE '%â‚%' "
+                                      f"OR {col} LIKE '%Ã%'").fetchall():
                     _con.execute(f"UPDATE jobs SET {col}=? WHERE id=?", (fix_text(r["v"]), r["id"]))
             _con.commit()
         try:
@@ -136,7 +141,7 @@ def decode(r):
 
 def fix_text(v):
     """Undo UTF-8 read as cp1252 ('â€”' -> '—', 'Ã©' -> 'é'); leaves clean text alone."""
-    if not isinstance(v, str) or not re.search(r"â€|Ã.|Â", v):
+    if not isinstance(v, str) or not re.search(r"â€|â‚|Ã.|Â", v):
         return v
     try:
         return v.encode("cp1252").decode("utf-8")

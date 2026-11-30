@@ -153,6 +153,8 @@ def score(job, profile, cfg):
             yrs_pen = 8
 
     total = 100 * (0.45 * skill_cov + 0.20 * tfit + 0.15 * loc_w + 0.15 * comp + 0.05 * edge) - yrs_pen
+    if not role_ok(job.get("title"))[0]:
+        total *= 0.5          # not your kind of role: keep it out of "Apply first" and the review queue
     breakdown = {"skills": round(skill_cov * 100), "title_fit": round(tfit * 100), "location": round(loc_w * 100),
                  "compensation": round(comp * 100), "domain_edge": round(edge * 100),
                  "years_penalty": yrs_pen, "families": fam, "city": city,
@@ -173,16 +175,26 @@ def required_years(job):
     return max(mins) if mins else None
 
 
-def eligible(job, cfg):
-    """(ok, reason). The auto-apply gate on top of the fit score."""
-    a, r = cfg["apply"], cfg["apply"].get("rules", {})
-    t = job.get("title") or ""
-    if NOT_ENG_TITLE.search(t):
-        return False, f"not an engineering role ({NOT_ENG_TITLE.search(t).group(0)})"
+def role_ok(title):
+    """(ok, reason) — is this an engineering / DevOps-family role at all?"""
+    t = title or ""
+    m = NOT_ENG_TITLE.search(t)
+    if m:
+        return False, f"not an engineering role ({m.group(0)})"
     if NON_ENGINEERING.search(t) and not re.search(r"devops|\bsre\b|site reliability|platform engineer", t, re.I):
         return False, "not an engineering role"
     if not ENG_TITLE.search(t):
         return False, "title doesn't name an engineering / DevOps role"
+    return True, ""
+
+
+def eligible(job, cfg):
+    """(ok, reason). The auto-apply gate on top of the fit score."""
+    a, r = cfg["apply"], cfg["apply"].get("rules", {})
+    t = job.get("title") or ""
+    ok, why = role_ok(t)
+    if not ok:
+        return False, why
     city = job.get("city") or canonical_city(job.get("location"))
     if city not in cfg["target"]["locations"]:
         return False, f"location not targeted ({job.get('location')})"

@@ -70,7 +70,7 @@ def _tick():
         last_ats = _last("scout:ats")
         if not last_ats or datetime.now(last_ats.tzinfo) - last_ats > timedelta(hours=cfg["schedule"]["scout_every_hours"]):
             threading.Thread(target=lambda: (AtsScoutAgent(cfg).run(), RemoteBoardsAgent(cfg).run(),
-                                             EnrichAgent(cfg).run(limit=150, browser=False), ScoreAgent(cfg).run()),
+                                             EnrichAgent(cfg).run(limit=150, browser="quiet"), ScoreAgent(cfg).run()),
                              daemon=True).start()
         last_mail = _last("mail")
         if not last_mail or datetime.now(last_mail.tzinfo) - last_mail > timedelta(minutes=cfg["schedule"]["mail_every_minutes"]):

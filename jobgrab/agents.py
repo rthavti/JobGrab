@@ -448,17 +448,23 @@ class EnrichAgent(Agent):
                 done += 1
             else:
                 need_browser.append(j)
+        headed = set(self.cfg.get("scan_headed", ["naukri", "linkedin", "indeed"]))
+        if browser == "quiet":            # 3-hourly: hidden browser only, never pops a window
+            quiet = [j for j in need_browser if (j["source"] if j["source"] in PORTALS else "ats") not in headed]
+            for j in need_browser:
+                if j not in quiet:
+                    self._fail(j, "this portal needs a visible browser; the 9:00 / 18:00 run will try", count=False)
+            need_browser = quiet
         if browser and need_browser:
             by_portal = {}
             for j in need_browser:
                 by_portal.setdefault(j["source"] if j["source"] in PORTALS else "ats", []).append(j)
-            headed = set(self.cfg.get("scan_headed", ["naukri", "linkedin", "indeed"]))
             for portal, jobs in by_portal.items():
                 with portal_context(portal, headless=portal not in headed) as ctx:
                     page = ctx.new_page()
                     for j in jobs:
                         done += self._browser_jd(page, portal, j)
-        elif need_browser:
+        elif need_browser and not browser:
             for j in need_browser:
                 self._fail(j, "not in the page data; the browser pass at the next 9:00 / 18:00 run will try", count=False)
         return f"fetched {done}/{len(todo)} descriptions"
@@ -508,6 +514,13 @@ class EnrichAgent(Agent):
                         if len(t) > 200:
                             desc = t
                             break
+            for _ in range(8):                                 # pages that draw the JD a few seconds late
+                if desc and len(desc) >= 200:
+                    break
+                desc = page.evaluate(JD_BLOCK_JS) or ""          # unknown layout: the block that reads like a JD
+                if len(desc) < 200:
+                    page.wait_for_timeout(1250)
+                    desc = jsonld_description(page.content()) or desc
             if desc and len(desc) > 200 and not self.BLOCKED.search(desc[:500]):
                 self._save(j, desc, "jd: posting page")
                 return 1
@@ -519,6 +532,27 @@ class EnrichAgent(Agent):
         except Exception as e:
             self._fail(j, f"page did not load ({e.__class__.__name__})")
             return 0
+
+
+# Finds the element that holds the job description on any site: most JD-section words, fewest menu links,
+# and the tightest container that still holds (almost) all of them.
+JD_BLOCK_JS = r"""() => {
+  const KW = /responsibilit|requirement|qualification|what you('|\u2019)ll do|about the (role|job)|job description|key skills|must[- ]have|nice to have|experience in|years of experience|you will|we are looking/ig;
+  const cands = [];
+  for (const el of document.querySelectorAll('div,section,article,main,td,ul')) {
+    if (el.closest('nav,header,footer,aside')) continue;
+    const t = (el.innerText || '').trim(); const n = t.length;
+    if (n < 300 || n > 25000) continue;
+    const hits = (t.match(KW) || []).length; if (hits < 2) continue;
+    const lt = [...el.querySelectorAll('a')].reduce((s, a) => s + (a.innerText || '').length, 0);
+    if (lt / n > 0.25) continue;                       // job lists, menus
+    cands.push({t, n, hits});
+  }
+  if (!cands.length) return '';
+  const maxHits = Math.max(...cands.map(c => c.hits));
+  const good = cands.filter(c => c.hits >= Math.ceil(maxHits * 0.8)).sort((a, b) => a.n - b.n);
+  return good[0].t;
+}"""
 
 
 def jsonld_description(html):
