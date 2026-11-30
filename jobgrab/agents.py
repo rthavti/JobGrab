@@ -580,10 +580,44 @@ CLOSED_RE = re.compile(
     r"(cette )?offre (d'emploi |d’emploi )?(n'est plus disponible|n’est plus disponible|a expiré)|"
     r"(diese )?stelle(nanzeige)? ist nicht mehr verfügbar|stellenangebot ist abgelaufen|"
     r"jawatan ini (telah ditutup|tidak lagi tersedia)", re.I)
-HUMAN_CHECK_RE = re.compile(r"confirm (that )?you are (a )?human|verify (that )?you are (a )?human|are you a robot|"
+HUMAN_CHECK_RE = re.compile(r"confirm (that )?you are (a )?human|verify(ing)? (that )?you are (a )?human|are you a robot|"
                             r"checking your browser|just a moment\.\.\.|complete the security check|unusual traffic|"
-                            r"press (and|&) hold", re.I)
+                            r"press (and|&) hold|additional verification required|access denied|"
+                            r"you don't have permission to access|request (was )?blocked", re.I)
+# portal shows "Login to apply" / "Register to apply" instead of an Apply button when the session has expired
+LOGIN_TO_APPLY_RE = re.compile(r"^\s*(log ?in|sign ?in|register|sign up)( now)? to apply\b", re.I)
+# one-click portals (Shine, Naukri, Foundit, Hirist) turn the button into "Applied" instead of showing a page
+APPLIED_STATE_RE = re.compile(r"^\s*(applied|already applied|application sent|applied successfully|✓\s*applied)\s*$", re.I)
+EMBED_ATS = re.compile(r"(greenhouse\.io/embed|boards\.greenhouse\.io|job-boards\.greenhouse\.io|jobs\.lever\.co|"
+                       r"jobs\.ashbyhq\.com|apply\.workable\.com|jobs\.smartrecruiters\.com)", re.I)
 ALREADY_RE = re.compile(r"you('ve| have) already applied|already applied (to|for) this|application already submitted", re.I)
+
+
+def _count_applied_state(page):
+    try:
+        return page.locator("button, a, span, div[role=button]").filter(has_text=APPLIED_STATE_RE).count()
+    except Exception:
+        return 0
+
+
+def _login_gate(page):
+    """Visible 'Login to apply' / 'Register to apply' control, or None."""
+    try:
+        loc = page.locator("button, a, [role=button]").filter(has_text=LOGIN_TO_APPLY_RE)
+        for i in range(min(loc.count(), 4)):
+            if loc.nth(i).is_visible():
+                return loc.nth(i)
+    except Exception:
+        pass
+    return None
+
+
+def clean_url(url):
+    """Links some sources store in a form that downloads instead of opening (jobs.workable.com/…/x.md)."""
+    u = (url or "").strip()
+    if re.search(r"jobs\.workable\.com/.+\.md$", u):
+        u = u[:-3]
+    return u
 
 
 def confirmed(page, before_url=""):
@@ -718,6 +752,15 @@ class ApplyAgent(Agent):
         for j in jobs:
             if not j:
                 continue
+            if not job_ids:
+                dup = db.one("SELECT a.result, a.portal FROM applications a JOIN jobs j2 ON j2.id=a.job_id "
+                             "WHERE j2.id!=? AND lower(trim(j2.company))=lower(trim(?)) AND lower(trim(j2.title))=lower(trim(?)) "
+                             "AND a.result IN ('applied','needs_manual') AND a.applied_at > datetime('now','-30 days')",
+                             (j["id"], j.get("company") or "", j.get("title") or ""))
+                if dup and (j.get("company") or "").strip():
+                    self.log(f"{j['company']} — {j['title']}: same role already {dup['result']} via {dup['portal']}, skipped")
+                    db.exec_("UPDATE jobs SET status='closed' WHERE id=?", (j["id"],)) if dup["result"] == "applied" else None
+                    continue
             if j.get("status") in ("applied", "closed"):
                 self.log(f"{j['company']} — {j['title']}: {j['status']}, skipped")
                 continue
@@ -881,10 +924,13 @@ class ApplyAgent(Agent):
         spec, a = spec or PORTALS[portal], self.cfg["apply"]
         portal = via or portal
         try:
-            target = job["apply_url"] or job["url"]
+            target = clean_url(job["apply_url"] or job["url"])
             try:
                 page.goto(target, timeout=45000, wait_until="domcontentloaded")
             except Exception as e:      # a previous job's late redirect/error page still navigating: settle, retry once
+                if "Download is starting" in str(e):
+                    return self._record(job, portal, "needs_manual",
+                                        f"The job link downloads a file instead of opening a page — open: {target}")
                 if not re.search(r"interrupted by another navigation|ERR_ABORTED|chrome-error", str(e)):
                     raise
                 page.wait_for_timeout(2000)
@@ -892,6 +938,19 @@ class ApplyAgent(Agent):
                 page.goto(target, timeout=45000, wait_until="domcontentloaded")
             human_pause(2, 4)
             dismiss_cookies(page)
+            # company careers pages that embed the real form (mongodb.com/…?gh_jid=, databricks.com/…?gh_jid=)
+            if not EMBED_ATS.search(page.url):
+                try:
+                    if "gh_jid=" in page.url:
+                        page.wait_for_selector("iframe[src*='greenhouse']", timeout=8000)
+                    src = page.evaluate("() => { const f = [...document.querySelectorAll('iframe')].map(x => x.src)"
+                                        ".find(u => /greenhouse\\.io|lever\\.co|ashbyhq\\.com|workable\\.com|smartrecruiters\\.com/.test(u));"
+                                        " return f || ''; }")
+                    if src:
+                        page.goto(src, timeout=45000, wait_until="domcontentloaded")
+                        human_pause(1.5, 2.5)
+                except Exception:
+                    pass
             host = re.sub(r"^https?://", "", page.url).split("/")[0].lower()
             if ACCOUNT_ATS.search(host) and spec is not GENERIC_SPEC:     # job board redirected straight to Workday/iCIMS…
                 return self._record(job, portal, "needs_manual",
@@ -941,8 +1000,12 @@ class ApplyAgent(Agent):
                                                "textarea, input[required], input[aria-required=true], "
                                                "select[required], [role=radiogroup], fieldset input[type=radio]")
             if not btn and not form_on_page:
-                if ctx and not _retry and PORTAL_HOST_RE.search(page.url) and self._needs_login(page):
+                if ctx and not _retry and PORTAL_HOST_RE.search(page.url) and (self._needs_login(page) or _login_gate(page)):
                     return self._login_and_retry(page, portal, job, spec, ctx)
+                if _login_gate(page):
+                    return self._record(job, portal, "needs_manual",
+                                        f"Sign-in needed on {portal}: the page shows 'Login to apply' — click Finish login once "
+                                        f"(Portals & agents)", shot=self._shot(page, job))
                 try:
                     html = page.content()[:300000]
                 except Exception:
@@ -950,7 +1013,10 @@ class ApplyAgent(Agent):
                 if ACCOUNT_ATS_HTML.search(html):
                     return self._record(job, portal, "needs_manual",
                                         f"Company portal (SuccessFactors/Taleo/iCIMS/Workday) requires an account — apply here: {page.url}")
-                return self._record(job, portal, "needs_manual", f"Apply button not found — open: {job['url']}")
+                self._debug(page, job, "apply button not found")
+                return self._record(job, portal, "needs_manual", f"Apply button not found — open: {job['url']}",
+                                    shot=self._shot(page, job))
+            applied_before = _count_applied_state(page)
             if btn:
                 n_before = len(ctx.pages) if ctx else 0
                 if not safe_click(btn, page):
@@ -1000,6 +1066,9 @@ class ApplyAgent(Agent):
                 last_sig = sig
                 if stuck >= 2:
                     err = ERROR_RE.search(page.inner_text("body")[:15000] or "")
+                    self._debug(page, job, "stuck on a step")
+                    if ctx and not _retry and (self._needs_login(page) or _login_gate(page)):
+                        return self._login_and_retry(page, portal, job, spec, ctx)
                     return self._handoff(page, job, portal, "Stuck on a step" + (f": '{err.group(0)}'" if err else ""))
                 nxt = None
                 for label in SUBMIT_WORDS + NEXT_WORDS:
@@ -1039,6 +1108,14 @@ class ApplyAgent(Agent):
                 return self._record(job, portal, "dry_run", "One-click apply reached (dry run)", shot=shot)
             if confirmed(page):
                 return self._record(job, portal, "applied", "One-click apply — confirmation seen", shot=shot, submitted=True)
+            for _ in range(4):        # Shine / Naukri: the Apply button turns into "Applied"
+                if _count_applied_state(page) > applied_before:
+                    return self._record(job, portal, "applied", "One-click apply — button now shows 'Applied'",
+                                        shot=self._shot(page, job), submitted=True)
+                page.wait_for_timeout(1000)
+            if ctx and not _retry and (self._needs_login(page) or _login_gate(page)):
+                return self._login_and_retry(page, portal, job, spec, ctx)
+            self._debug(page, job, "no confirmation after apply")
             return self._handoff(page, job, portal, "No confirmation after Apply")
         except Exception as e:
             msg = str(e)
@@ -1138,7 +1215,8 @@ class ApplyAgent(Agent):
                 learned = learned_answers().get(_norm_label(label))
                 if tag == "TEXTAREA" and key not in ("full_name", "linkedin", "career_start_year", "located_in",
                                                      "total_experience_years", "relevant_experience_years",
-                                                     "notice_period_days", "current_location") and not learned:
+                                                     "notice_period_days", "current_location", "willing_to_relocate",
+                                                     "worked_here_before") and not learned:
                     mode = self.cfg["apply"].get("ai_answers", "draft")
                     if mode == "off" or not label:
                         if required:
@@ -1277,7 +1355,13 @@ class ApplyAgent(Agent):
         """Save page HTML + an inventory of every form field (used by --test-all)."""
         d = getattr(self, "debug_dir", None)
         if not d:
-            return
+            d = config.DATA / "debug" / "apply"
+            try:
+                old_files = sorted(d.glob("*"), key=lambda f: f.stat().st_mtime) if d.exists() else []
+                for f in old_files[:-400]:
+                    f.unlink()
+            except Exception:
+                pass
         try:
             d.mkdir(parents=True, exist_ok=True)
             base = job["id"].replace(":", "_")
@@ -1416,8 +1500,10 @@ class ApplyAgent(Agent):
         status = {"applied": "applied", "dry_run": "queued", "needs_manual": "needs_manual", "failed": "failed",
                   "closed": "closed"}[result]
         db.exec_("UPDATE jobs SET status=? WHERE id=?", (status, job["id"]))
-        db.exec_("INSERT INTO applications (job_id, portal, applied_at, mode, result, detail, screenshot) VALUES (?,?,?,?,?,?,?)",
-                 (job["id"], portal, db.now(), "submitted" if submitted else result, result, detail, shot))
+        db.exec_("INSERT INTO applications (job_id, portal, applied_at, mode, result, detail, screenshot, stage) "
+                 "VALUES (?,?,?,?,?,?,?,?)",
+                 (job["id"], portal, db.now(), "submitted" if submitted else result, result, detail, shot,
+                  "applied" if result == "applied" else None))
         self.log(f"{job['company']} — {job['title']}: {result} ({detail})")
         return result
 

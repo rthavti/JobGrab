@@ -45,6 +45,26 @@ NON_ENGINEERING = re.compile(
     r"support engineer|operations manager|scrum master|delivery manager|intern\b|trainee|fresher)", re.I)
 
 
+# A title must name an engineering role…
+ENG_TITLE = re.compile(
+    r"\b(devops|devsecops|mlops|llmops|sre|site reliability|reliability engineer\w*|"
+    r"platform (engineer\w*|architect|lead|team|ops)|platforms? & engineering|infrastructure (engineer\w*|architect|lead|specialist|automation)|"
+    r"cloud (engineer\w*|architect\w*|infrastructure|platform|devops|native|ops|automation|security|network)|"
+    r"release (engineer\w*|automation|management|manager|lead|train engineer)|release & environment manager|environment manager|build (and|&) release|ci ?/ ?cd|kubernetes|k8s|"
+    r"automation (engineer|lead|architect)|forward[- ]deployed|solutions? architect|systems? engineer|"
+    r"software (engineer\w*|development)|engineering (manager|lead|head|director)|head of engineering|"
+    r"director\W+(of\W+)?(engineering|sre|site reliability|platform|infrastructure|devops)|"
+    r"technology (manager|head|lead)|technical lead|tech lead|principal engineer|staff engineer|"
+    r"backend (lead|engineer)|ai platform|data platform\w*|engineer)\b", re.I)
+# …and must not be in another domain even if it says "infrastructure" or "cloud"
+NOT_ENG_TITLE = re.compile(
+    r"\b(real estate|epc|mep|commercial head|business head|chief of staff|anaplan|financial planning|fp&a|"
+    r"ar|accounts? (receivable|payable)|biw|closure design|mechanical|civil|hvac|electrical design|scientific|"
+    r"dft|design for testability|vlsi|asic|analog|rtl|physical design|pharma|clinical|chemist|ibp|"
+    r"sap (fico|sd|mm|abap|basis)|analyst|project manag\w+|program manag\w+|pre-?sales|presales|"
+    r"bid manager|procurement|supply chain|logistics|facilit\w+|construction|interior)\b", re.I)
+
+
 INDIA_HINTS = ["india", "hyderabad", "bengaluru", "bangalore", "chennai", "pune", "mumbai", "delhi", "gurgaon",
                "gurugram", "noida", "kolkata", "ahmedabad", "kochi", "coimbatore", "telangana", "karnataka",
                "maharashtra", "tamil nadu", "kerala", "haryana", "apac", "asia"]
@@ -67,7 +87,7 @@ def canonical_city(location):
 
 def title_fit(title, profile_skills):
     t = (title or "").lower() + " "
-    fam = [f for f, keys in FAMILY.items() if any(k in t for k in keys)]
+    fam = [f for f, keys in FAMILY.items() if any(re.search(rf"\b{re.escape(k.strip())}\b", t) for k in keys)]
     sen = max([v for k, v in SENIOR.items() if k in t], default=0.5)
     fam_score = 0.0
     if any(f in fam for f in ("devops", "platform", "sre")):
@@ -157,8 +177,12 @@ def eligible(job, cfg):
     """(ok, reason). The auto-apply gate on top of the fit score."""
     a, r = cfg["apply"], cfg["apply"].get("rules", {})
     t = job.get("title") or ""
-    if NON_ENGINEERING.search(t) and not re.search(r"devops|\bsre\b|site reliability|platform engineer|infrastructure|cloud", t, re.I):
+    if NOT_ENG_TITLE.search(t):
+        return False, f"not an engineering role ({NOT_ENG_TITLE.search(t).group(0)})"
+    if NON_ENGINEERING.search(t) and not re.search(r"devops|\bsre\b|site reliability|platform engineer", t, re.I):
         return False, "not an engineering role"
+    if not ENG_TITLE.search(t):
+        return False, "title doesn't name an engineering / DevOps role"
     city = job.get("city") or canonical_city(job.get("location"))
     if city not in cfg["target"]["locations"]:
         return False, f"location not targeted ({job.get('location')})"

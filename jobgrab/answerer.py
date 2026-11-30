@@ -26,14 +26,20 @@ def _resume_lines(text):
     return [l for l in lines if len(l) > 40]
 
 
+TOOL_SPAN = re.compile(r"\b(?:with|using|implemented|used|use|worked on|experience (?:in|on)|knowledge of|exposure to|"
+                       r"proficien\w* (?:in|with)|expertise in|hands[- ]on (?:experience )?(?:with|in|on)|such as|like|e\.g\.)"
+                       r"\s+(.{2,200}?)(?:\?|$|\.\s)", re.I)
+
+
 def _tools_in(question):
-    """Skills named in the question: taxonomy hits + capitalised product-like words (Bicep, Ansible, Vault)."""
+    """Skills named in the question: taxonomy hits, plus product-like names only where the question lists tools
+    ("experience with Camunda or Temporal"). Places, companies, money words are never treated as tools."""
     found = set(skills.extract(question))
-    for w in re.findall(r"\b([A-Z][a-zA-Z0-9+#.]{2,})\b", question):
-        if w.lower() not in STOP and w not in ("Rate", "Briefly", "Which", "What", "Before", "None", "Basic",
-                                               "Intermediate", "Expert", "Describe", "How", "Do", "Have", "Are", "IaC",
-                                               "Mandatory", "Optional", "Required", "Question", "Answer"):
-            found.add(w)
+    for m in TOOL_SPAN.finditer(question):
+        for w in re.findall(r"\b([A-Z][a-zA-Z0-9+#.]{1,}|[A-Z]{2,}[a-z]?)\b", m.group(1)):
+            if w.lower() not in STOP and w not in ("Yes", "No", "Please", "Specify", "Other", "Others", "Etc", "Any",
+                                                   "The", "Your", "Tool", "Tools", "Single", "State"):
+                found.add(w)
     return sorted(found)
 
 
@@ -102,8 +108,12 @@ def _local(question, resume_text, resume_skills, years, limit):
             score += 2 if list_q else -2                    # right answer to "which tools…", noise otherwise
         if re.match(r"^(built|designed|led|architected|automated|scaled|managed|developed|ran|deployed|aligned|created)\b", sent, re.I):
             score += 2                                      # concrete achievement
-        if have and not hits and not list_q:   # question names tools: only quote lines that show them
+        specific = [h for h in have if h.lower() not in GENERIC]
+        if specific and not hits and not list_q:   # question names tools: only quote lines that show them
             continue
+        if not specific and have:                  # only generic asks (CI/CD): count them for relevance
+            hits = sum(1 for h in have if re.search(re.escape(h), sent, re.I))
+            score += 3 * hits
         if score >= 2:
             scored.append((score, -len(sent), sent))
     chosen = []
@@ -148,7 +158,12 @@ def _llm(question, resume_text, job, limit):
 
 
 NUMERIC_Q = re.compile(r"\b(which|what) (year|month|date)\b|since when|\bhow many\b|number of|\bin years\b|"
-                       r"\b(ctc|salary|lpa|percentage|percent|%|notice period|date of birth|dob|pin ?code|zip)\b", re.I)
+                       r"\b(ctc|salary|lpa|lakhs?|percentage|percent|%|notice period|date of birth|dob|pin ?code|zip|"
+                       r"compensation|break-?up|esops?|stipend|package|remuneration|scale|how (large|big)|team size|budget|revenue)\b", re.I)
+# questions only you can answer: motivation, preferences, personal circumstances
+PERSONAL_Q = re.compile(r"\bwhy (do|would) you (want|like)|why (are you|this|our)|what (excites|attracts|interests) you|"
+                        r"cover letter|tell us about yourself|why should we|your (career )?goals?|\brelocat\w*|"
+                        r"\bopen to (relocat|travel|work from|shift)|willing to (relocat|travel)|reason for (leaving|change)", re.I)
 
 
 PLACEHOLDER_WORDS = set("mandatory optional required question questions answer your here please field text "
@@ -167,7 +182,9 @@ def draft(question, job=None, limit=500):
     if is_placeholder(question):
         return None, "question text not readable — answer it once in the Answer bank"
     if NUMERIC_Q.search(question):
-        return None, "asks for a number/year/date — answer it once in the Answer bank"
+        return None, "asks for a number/year/date/pay — answer it once in the Answer bank"
+    if PERSONAL_Q.search(question):
+        return None, "a question only you can answer (motivation / relocation / reasons) — answer it once in the Answer bank"
     from . import profile
     pr = profile.get()
     if not pr:
@@ -180,10 +197,20 @@ def draft(question, job=None, limit=500):
         except Exception:
             pass
     ans = _local(question, text, set(parsed.get("skills", [])), parsed.get("years_experience"), limit)
+    q_clean = re.sub(r"^\W*(yes|no)\s*:\s*(\d+\.\s*)?", "", question, flags=re.I)
+    yn = yes_no_experience(q_clean)
+    if yn is None and YESNO_EXP.search(q_clean):     # "do you have experience with X?" but X isn't clear-cut
+        return None, "yes/no about experience your resume doesn't clearly show — answer it once in the Answer bank"
+    if yn == "No" and not ans.startswith("No hands-on"):
+        ans = "No. " + ans
+    elif yn == "Yes" and ans:
+        ans = "Yes. " + ans
+    elif yn == "No" and not ans.startswith("No hands-on"):
+        ans = "No — " + ans[0].lower() + ans[1:]
     return (ans, "resume") if len(ans) >= 12 else (None, "nothing relevant on the resume")
 
 
-YESNO_EXP = re.compile(r"^\W*(have|do|are) you (ever )?(have |got |had )?(any )?(hands[- ]on |prior |previous |professional )?"
+YESNO_EXP = re.compile(r"^\W*(?:\d+\.\s*)?(?:[\w /&-]{0,60}?\s)?(have|do|are) you (ever )?(have |got |had )?(any )?(hands[- ]on |prior |previous |professional )?"
                        r"(worked|experience|used|familiar|proficient|knowledge|exposure)", re.I)
 
 

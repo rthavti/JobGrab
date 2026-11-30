@@ -228,7 +228,7 @@ function vApps(){
   <div class="card" style="padding:0"><table><thead><tr><th>When</th><th>Role</th><th>Portal</th><th>Result</th><th>Stage</th><th>Proof</th></tr></thead><tbody>
   ${S.apps.map(a=>`<tr><td class="tiny">${fmtDate(a.applied_at)}</td><td><a href="#" onclick="openJob('${esc(a.job_id)}');return false" class="t-title">${esc(a.title)}</a><div class="t-co">${esc(a.company)}</div><div class="tiny">${linkify(a.detail)}</div></td>
    <td><span class="pill src">${esc(a.portal)}</span></td><td><span class="st ${a.result==="applied"?"applied":a.result==="dry_run"?"queued":"needs_manual"}">${esc(a.result==="applied"?"applied ✓":a.result)}</span></td>
-   <td><select onchange="setStage(${a.id},this.value)">${stages.map(s=>`<option ${a.stage===s?"selected":""}>${s}</option>`).join("")}</select></td>
+   <td>${a.result==="applied"?`<select onchange="setStage(${a.id},this.value)">${stages.map(s=>`<option ${a.stage===s?"selected":""}>${s}</option>`).join("")}</select>`:`<span class="tiny">not sent</span>`}</td>
    <td>${a.screenshot?`<a target="_blank" href="/api/screenshot/${esc(a.screenshot)}?token=${encodeURIComponent(TOKEN)}">screenshot</a>`:"—"}
      ${a.result!=="applied"?`<div style="margin-top:6px"><button class="btn sm ok" onclick="finishNow('${esc(a.job_id)}')">Finish now</button></div>`:""}</td></tr>`).join("")||"<tr><td colspan=6 class=empty>No applications yet. Approve roles in the Review queue.</td></tr>"}
   </tbody></table></div>`;

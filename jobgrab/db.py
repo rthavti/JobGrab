@@ -1,5 +1,6 @@
 """SQLite persistence. One file, WAL mode, safe across the server + scheduler threads."""
 import json
+import re
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -74,6 +75,12 @@ def tx():
             _con.execute("UPDATE applications SET result='unverified', mode='unverified', "
                          "detail='Not confirmed by the site (older JobGrab) — check or re-apply' "
                          "WHERE result='applied' AND detail IN ('One-click apply confirmed','Submitted')")
+            # stage only means something for real submissions
+            _con.execute("UPDATE applications SET stage=NULL WHERE result!='applied' AND stage='applied'")
+            # titles/companies scraped as cp1252 mojibake ("â€”" for "—")
+            for col in ("title", "company"):
+                for r in _con.execute(f"SELECT id, {col} v FROM jobs WHERE {col} LIKE '%â€%' OR {col} LIKE '%Ã%'").fetchall():
+                    _con.execute(f"UPDATE jobs SET {col}=? WHERE id=?", (fix_text(r["v"]), r["id"]))
             _con.commit()
         try:
             yield _con
@@ -114,9 +121,22 @@ def decode(r):
     return r
 
 
+def fix_text(v):
+    """Undo UTF-8 read as cp1252 ('â€”' -> '—', 'Ã©' -> 'é'); leaves clean text alone."""
+    if not isinstance(v, str) or not re.search(r"â€|Ã.|Â", v):
+        return v
+    try:
+        return v.encode("cp1252").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return v.replace("â€”", "—").replace("â€“", "–").replace("â€™", "’").replace("Â", "")
+
+
 def upsert_job(j):
     """Insert a newly discovered job, or refresh last_seen. Returns True if it was new."""
     ts = now()
+    for k in ("title", "company", "location"):
+        if k in j:
+            j[k] = fix_text(j[k])
     existing = one("SELECT id, status FROM jobs WHERE id=?", (j["id"],))
     payload = {k: (json.dumps(v) if k in JSON_COLS and not isinstance(v, str) else v) for k, v in j.items()}
     if existing:
