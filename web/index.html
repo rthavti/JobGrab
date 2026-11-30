@@ -236,13 +236,35 @@ function vApps(){
 async function finishNow(id){if(S.demo)return toast("Runs in the live app");await api("/api/apply",{method:"POST",body:{job_ids:[id]}});toast("Opening the form — JobGrab fills what it knows and waits for you to finish and submit")}
 async function setStage(id,stage){if(S.demo){S.apps.find(a=>a.id===id).stage=stage;return toast("Stage updated")}await api(`/api/applications/${id}/stage`,{method:"POST",body:{stage}});toast("Stage updated")}
 
-function vInbox(){
+async function vInbox(){
   const cats=["interview","assessment","offer","recruiter","acknowledged","rejected","other"];
   const f=S.inboxCat||"";const list=S.emails.filter(e=>!f||e.category===f);
+  const ms=S.demo?{accounts:["your Gmail (demo)"],last:null}:await api("/api/mail/status").catch(()=>({accounts:[],last:null}));
+  const last=ms.last, failed=last&&/login failed|not configured|could not/i.test((last.summary||"")+(last.log||""));
+  const status=!ms.accounts.length
+   ?`<div class="card" style="border-color:var(--warn,#f59e0b)"><h3 style="margin-top:0">Connect Gmail to see replies</h3>
+     <div class="sub">JobGrab signs in with a Google <b>App Password</b> (your normal password is never used; revoke it any time at the same Google page), opens the inbox read-only, and keeps only emails about companies you applied to. The App Password is stored in Windows Credential Manager, not in a file.</div>
+     <ol class="tiny" style="line-height:1.8"><li>Turn on 2-Step Verification: <a target="_blank" href="https://myaccount.google.com/signinoptions/two-step-verification">myaccount.google.com → Security</a></li>
+     <li>Create an App Password (name it "JobGrab"): <a target="_blank" href="https://myaccount.google.com/apppasswords">myaccount.google.com/apppasswords</a></li>
+     <li>Paste the 16 letters below. Repeat for your second Gmail address.</li></ol>
+     ${mailForm()}</div>`
+   :`<div class="card row" style="justify-content:space-between;align-items:center"><div><b>Gmail:</b> ${ms.accounts.map(a=>`${esc(a)} <a class="tiny" href="#" onclick="mailRemove('${esc(a)}');return false">remove</a>`).join(" · ")}
+     <div class="tiny ${failed?"bad":""}">${last?`Last check ${fmtDate(last.finished_at||last.started_at)} — ${esc(last.summary||last.status)}`:"Not checked yet"}</div></div>
+     <div class="row"><button class="btn sm" onclick="mailCheck()">Check now</button><details><summary class="btn sm">Add inbox</summary>${mailForm()}</details></div></div>`;
   $("#view").innerHTML=`<header class="top"><div><h1>Replies inbox</h1><div class="sub">Only emails tied to companies you applied to, or recruiter replies about roles. Everything else in Gmail is ignored and never stored.</div></div></header>
+  ${status}
   <div class="filters"><button class="btn sm ${!f?"pri":""}" onclick="S.inboxCat='';vInbox()">All ${S.emails.length}</button>${cats.map(c=>`<button class="btn sm ${f===c?"pri":""}" onclick="S.inboxCat='${c}';vInbox()">${c} ${S.emails.filter(e=>e.category===c).length}</button>`).join("")}</div>
   <div class="card" style="padding:0"><table><tbody>${list.map(e=>`<tr><td style="width:110px"><span class="st ${e.category}">${esc(e.category)}</span></td><td><div class="t-title">${esc(e.subject)}</div><div class="t-co">${esc(e.sender)} ${e.title?"· re: "+esc(e.title):""}</div><div class="tiny">${esc(e.snippet)}</div></td><td class="tiny">${fmtDate(e.received_at)}</td></tr>`).join("")||`<tr><td class=empty>${S.demo?"Gmail tracking runs in the live app (IMAP + App Password). Replies land here, classified as interview / assessment / rejection / recruiter.":"No replies yet."}</td></tr>`}</tbody></table></div>`;
 }
+
+function mailForm(){return `<div class="row" style="margin-top:8px"><input id="mUser" placeholder="you@gmail.com" style="min-width:220px">
+  <input id="mPass" type="password" placeholder="16-letter App Password" style="min-width:200px" autocomplete="off">
+  <button class="btn sm pri" onclick="mailSave()">Connect</button></div>`}
+async function mailSave(){if(S.demo)return toast("Runs in the live app");
+  try{const r=await api("/api/mail/account",{method:"POST",body:{user:$("#mUser").value,app_password:$("#mPass").value}});toast(r.message);setTimeout(vInbox,1500)}
+  catch(e){toast((e.message||"Could not connect").split(" — ").pop())}}
+async function mailCheck(){if(S.demo)return toast("Runs in the live app");await api("/api/mail/check",{method:"POST",body:{}});toast("Checking Gmail — new replies appear in a minute");setTimeout(async()=>{S.emails=await api("/api/emails");vInbox()},45000)}
+async function mailRemove(u){if(!confirm(`Disconnect ${u}? The App Password is deleted from this PC.`))return;await api("/api/mail/remove",{method:"POST",body:{user:u}});vInbox()}
 
 async function vBank(){
   const r=S.demo?{questions:[],ready:[]}:await api("/api/answer-bank");

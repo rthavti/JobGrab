@@ -163,6 +163,13 @@ class H(BaseHTTPRequestHandler):
             if p == "/api/answer-bank":
                 from . import questions
                 return self._send(200, {"questions": questions.answer_bank(), "ready": questions.ready_jobs()})
+            if p == "/api/mail/status":
+                from .agents import MailAgent
+                accts = [u for u, _ in MailAgent.accounts()]
+                last = db.one("SELECT started_at, finished_at, status, summary, log FROM runs WHERE agent='mail' "
+                              "ORDER BY id DESC LIMIT 1")
+                return self._send(200, {"accounts": accts, "vault": vault.backend(), "last": dict(last) if last else None,
+                                        "stored": db.one("SELECT COUNT(*) n FROM emails")["n"]})
             if p == "/api/runs":
                 return self._send(200, db.rows("SELECT * FROM runs ORDER BY id DESC LIMIT 100"))
             if p == "/api/settings":
@@ -220,6 +227,34 @@ class H(BaseHTTPRequestHandler):
                 kw = {"scout": kind in ("full", "scout"), "apply": kind == "full"}
                 threading.Thread(target=lambda: run_cycle("manual", **kw), daemon=True).start()
                 return self._send(202, {"started": kind})
+            if p == "/api/mail/account":
+                from .agents import MailAgent, mail_addresses, set_mail_addresses
+                user = (body.get("user") or "").strip()
+                pw = (body.get("app_password") or "").replace(" ", "")
+                if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", user, re.I) or len(pw) < 12:
+                    return self._send(400, {"error": "enter the Gmail address and the 16-letter App Password"})
+                ok, msg = MailAgent.test_login(user, pw)
+                if not ok:
+                    return self._send(400, {"error": msg})
+                if not vault.backend():
+                    return self._send(400, {"error": "no secure store on this PC — run: pip install keyring"})
+                vault.save(f"gmail:{user.lower()}", user, pw)
+                set_mail_addresses(mail_addresses() + [user.lower()])
+                threading.Thread(target=lambda: MailAgent(config.load()).run(), daemon=True).start()
+                return self._send(200, {"ok": True, "message": f"{user} connected — checking the last 30 days now"})
+            if p == "/api/mail/remove":
+                from .agents import mail_addresses, set_mail_addresses
+                user = (body.get("user") or "").strip().lower()
+                try:
+                    vault.delete(f"gmail:{user}")
+                except Exception:
+                    pass
+                set_mail_addresses([a for a in mail_addresses() if a != user])
+                return self._send(200, {"ok": True})
+            if p == "/api/mail/check":
+                from .agents import MailAgent
+                threading.Thread(target=lambda: MailAgent(config.load()).run(), daemon=True).start()
+                return self._send(202, {"started": True})
             if p == "/api/answer-bank":
                 from . import questions
                 n = questions.save_answers(body.get("answers") or {})

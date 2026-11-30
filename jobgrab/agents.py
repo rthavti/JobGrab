@@ -1447,9 +1447,39 @@ class MailAgent(Agent):
             u, p = os.environ.get(f"JOBGRAB_GMAIL_USER{sfx}"), os.environ.get(f"JOBGRAB_GMAIL_APP_PASSWORD{sfx}")
             if u and p:
                 out.append((u.strip(), p.strip().replace(" ", "")))
+        # inboxes connected from the Replies inbox page (App Password kept in the vault, never in files)
+        from . import vault
+        seen = {u.lower() for u, _ in out}
+        for addr in mail_addresses():
+            if addr.lower() in seen:
+                continue
+            try:
+                c = vault.get(f"gmail:{addr.lower()}")
+            except Exception:
+                c = None
+            if c:
+                out.append((c[0], c[1]))
         return out
 
-    def work(self, days=14):
+    @staticmethod
+    def test_login(user, app_password):
+        """(ok, message). Used before an App Password is saved."""
+        try:
+            m = imaplib.IMAP4_SSL("imap.gmail.com", timeout=20)
+            m.login(user, app_password.replace(" ", ""))
+            m.logout()
+            return True, "connected"
+        except imaplib.IMAP4.error as e:
+            msg = str(e)
+            if "Application-specific password required" in msg or "web login required" in msg.lower():
+                return False, "Google needs an App Password here, not your normal Gmail password"
+            return False, "Google rejected this address / App Password (check both; IMAP must be on in Gmail settings)"
+        except Exception as e:
+            return False, f"could not reach Gmail ({e.__class__.__name__}) — check your internet connection"
+
+    def work(self, days=None):
+        if days is None:      # first run after connecting: look back 30 days, then 14
+            days = 30 if not db.one("SELECT 1 FROM emails LIMIT 1") else 14
         accts = self.accounts()
         if not accts:
             return "Gmail not configured (set JOBGRAB_GMAIL_USER / JOBGRAB_GMAIL_APP_PASSWORD in .env)"
@@ -1477,11 +1507,13 @@ class MailAgent(Agent):
         since = (datetime.now() - timedelta(days=days)).strftime("%d-%b-%Y")
         _, ids = m.search(None, f'(SINCE "{since}")')
         stored = 0
-        for num in ids[0].split()[-600:]:
-            _, hd = m.fetch(num, "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM SUBJECT DATE)])")
-            _, bd = m.fetch(num, "(BODY.PEEK[TEXT]<0.3000>)")
-            hdr = email.message_from_bytes(hd[0][1])
-            body = bd[0][1].decode("utf-8", "ignore") if bd and isinstance(bd[0], tuple) else ""
+        for num in ids[0].split()[-1500:]:
+            _, data = m.fetch(num, "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM SUBJECT DATE)] BODY.PEEK[TEXT]<0.3000>)")
+            parts = [x for x in data if isinstance(x, tuple)]
+            if not parts:
+                continue
+            hdr = email.message_from_bytes(parts[0][1])
+            body = parts[1][1].decode("utf-8", "ignore") if len(parts) > 1 else ""
             mid = hdr.get("Message-ID") or f"{user}:{num.decode()}@local"
             if db.one("SELECT 1 FROM emails WHERE id=?", (mid,)):
                 continue  # same message seen via the other inbox (forwarding) — store once
@@ -1507,9 +1539,24 @@ class MailAgent(Agent):
         return stored
 
 
+def mail_addresses():
+    """Addresses connected from the app (no secrets in this file)."""
+    f = config.DATA / "mail_accounts.json"
+    try:
+        return json.loads(f.read_text()) if f.exists() else []
+    except Exception:
+        return []
+
+
+def set_mail_addresses(addrs):
+    (config.DATA / "mail_accounts.json").write_text(json.dumps(sorted(set(addrs))))
+
+
 def _company_tokens(name):
     stop = {"the", "inc", "ltd", "limited", "private", "pvt", "technologies", "technology", "global", "india",
-            "center", "centre", "companies", "group", "solutions", "services", "of", "and"}
+            "center", "centre", "companies", "group", "solutions", "services", "of", "and", "healthcare", "software",
+            "systems", "consulting", "labs", "digital", "cloud", "data", "tech", "infotech", "corporation", "corp",
+            "llc", "llp", "company", "networks", "financial", "international", "health"}
     toks = [t for t in re.findall(r"[a-z0-9]+", (name or "").lower()) if t not in stop and len(t) > 2]
     return toks[:2]
 
