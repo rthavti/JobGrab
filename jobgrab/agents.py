@@ -701,6 +701,40 @@ EMBED_ATS = re.compile(r"(greenhouse\.io/embed|boards\.greenhouse\.io|job-boards
 ALREADY_RE = re.compile(r"you('ve| have) already applied|already applied (to|for) this|application already submitted", re.I)
 
 
+def settle(page, max_wait=25):
+    """Let redirects finish and wait out self-clearing checks (Cloudflare 'verifying you are human',
+    Indeed's 'Additional verification'): in a real, visible Chrome they pass by themselves in a few seconds.
+    Returns True if the page is clear, False if a check is still showing."""
+    try:
+        page.wait_for_load_state("networkidle", timeout=10000)
+    except Exception:
+        pass
+    deadline = time.time() + max_wait
+    while True:
+        try:
+            body = page.inner_text("body")[:4000] if page.query_selector("body") else ""
+            title = page.title() or ""
+        except Exception:
+            body, title = "", ""
+        if not (HUMAN_CHECK_RE.search(body) or HUMAN_CHECK_RE.search(title)):
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=10000)
+            except Exception:
+                pass
+            return True
+        if time.time() > deadline:
+            return False
+        page.wait_for_timeout(1500)
+
+
+def short_link(page_url, job):
+    """The link to show you: the page you'd land on, unless it's a huge tracking redirect."""
+    u = page_url or ""
+    if len(u) > 160 or "/rc/clk" in u or "/uie/clk" in u or "/pagead/" in u:
+        return job.get("url") or u[:160]
+    return u
+
+
 def _count_applied_state(page):
     try:
         return page.locator("button, a, span, div[role=button]").filter(has_text=APPLIED_STATE_RE).count()
@@ -910,6 +944,30 @@ class ApplyAgent(Agent):
                         pending.pop(0)
         return json.dumps(results)[:500] or "nothing to apply"
 
+    def _account_portal(self, page, job, portal, host, clicked=False):
+        """Workday / iCIMS / SuccessFactors / Taleo need an account per company, which JobGrab never creates.
+        Unattended: record it with a short link. When you clicked Finish now / Auto-apply: press Apply for you and
+        keep the window open so you sign in (or create the account) and submit; JobGrab records the confirmation."""
+        ats = next((n for k, n in (("myworkday", "Workday"), ("icims", "iCIMS"), ("successfactors", "SuccessFactors"),
+                                   ("taleo", "Taleo"), ("oraclecloud", "Oracle"), ("amazon.jobs", "Amazon")) if k in host),
+                   host)
+        if getattr(self, "interactive", False):
+            if not clicked:
+                for t in APPLY_WORDS:
+                    loc = page.get_by_role("button", name=re.compile(rf"^\s*{re.escape(t)}\b", re.I))
+                    if not loc.count():
+                        loc = page.get_by_role("link", name=re.compile(rf"^\s*{re.escape(t)}\b", re.I))
+                    if loc.count() and loc.first.is_visible():
+                        safe_click(loc.first.element_handle(), page)
+                        settle(page, 10)
+                        break
+            return self._handoff(page, job, portal,
+                                 f"{ats} needs your own account for this company — sign in or create it here, then submit")
+        return self._record(job, portal, "needs_manual",
+                            f"{ats} portal — needs your own account for this company, which JobGrab doesn't create. "
+                            f"Click Finish now: JobGrab opens it and presses Apply, you sign in and submit — "
+                            f"or open: {short_link(page.url, job)}", shot=self._shot(page, job))
+
     def _login_and_retry(self, page, portal, job, spec, ctx):
         sess = ensure_session(ctx, portal)
         if sess in ("ok", "logged_in"):
@@ -1059,13 +1117,14 @@ class ApplyAgent(Agent):
                         human_pause(1.5, 2.5)
                 except Exception:
                     pass
+            clear = settle(page)
             host = re.sub(r"^https?://", "", page.url).split("/")[0].lower()
             if ACCOUNT_ATS.search(host) and spec is not GENERIC_SPEC:     # job board redirected straight to Workday/iCIMS…
+                return self._account_portal(page, job, portal, host)
+            if not clear:
                 return self._record(job, portal, "needs_manual",
-                                    f"Company portal requires creating an account ({host}) — apply here: {page.url}")
-            if HUMAN_CHECK_RE.search(page.inner_text("body")[:4000]):
-                return self._record(job, portal, "needs_manual",
-                                    f"Site shows a 'confirm you are human' check — apply by hand: {page.url}")
+                                    f"Site kept showing a 'confirm you are human' check for 25 s — apply by hand: "
+                                    f"{short_link(page.url, job)}", shot=self._shot(page, job))
             if moved_to_homepage(target, page.url):
                 return self._record(job, portal, "closed", f"Posting removed (link now opens {page.url})")
             body = page.inner_text("body")[:20000]
@@ -1143,20 +1202,20 @@ class ApplyAgent(Agent):
                     self._extra_pages.append(newp)
                     page = newp
                     human_pause(1.5, 3)
-                if HUMAN_CHECK_RE.search(page.inner_text("body")[:4000]):
+                if not settle(page):
                     return self._record(job, portal, "needs_manual",
-                                        f"Site shows a 'confirm you are human' check — apply by hand: {page.url}")
+                                        f"Site kept showing a 'confirm you are human' check for 25 s — apply by hand: "
+                                        f"{short_link(page.url, job)}", shot=self._shot(page, job))
                 host = re.sub(r"^https?://", "", page.url).split("/")[0].lower()
                 if ACCOUNT_ATS.search(host):
-                    return self._record(job, portal, "needs_manual",
-                                        f"Company portal requires creating an account ({host}) — apply here: {page.url}")
+                    return self._account_portal(page, job, portal, host, clicked=True)
                 company_site = not PORTAL_HOST_RE.search(host)
                 if (spec is GENERIC_SPEC or company_site) and page.query_selector("input[type=password]") and re.search(
                         r"create (an |your )?account|register|sign up|new user|candidate (login|account)"
                         + (r"|sign in|log in|login" if company_site else ""),
                         page.inner_text("body")[:6000], re.I):
                     return self._record(job, portal, "needs_manual",
-                                        f"Company portal requires creating an account — apply here: {page.url}")
+                                        f"Company portal requires creating an account — apply here: {short_link(page.url, job)}")
                 if ctx and not _retry and self._needs_login(page):
                     return self._login_and_retry(page, portal, job, spec, ctx)
                 if ctx and spec.get("external_markers") and EXTERNAL_RE.search(page.inner_text("body")[:5000]):
